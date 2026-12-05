@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2265,6 +2266,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
         }
         let _ = nv_rs_pci_bus_master(pci, true);
+        open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 1);
     }
@@ -2855,6 +2857,15 @@ unsafe fn resolve_bringup_mode() -> (bool, u32) {
     (runtime, level)
 }
 
+/// Emit an open-path trace step (note `0x4c4700f0`) when the `open_trace`
+/// module parameter is enabled. Used to time the sequence between the
+/// device-node open and the first legacy bring-up note.
+fn open_trace_note(pci: *mut core::ffi::c_void, step: u32) {
+    if unsafe { nv_rs_open_trace_enabled() } != 0 {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_00f0, step) };
+    }
+}
+
 /// # Safety
 /// A published owner serializes device-node access against destruction of
 /// the key storage. This entry runs in sleepable VFS context.
@@ -2868,12 +2879,15 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
         }
         let result: Result<(), i32> = (|| {
             let lease = gpu_registry::acquire(key.read())?;
+            open_trace_note(lease.pci_token(), 0x02);
             lease.with_open_power(|| {
+                open_trace_note(lease.pci_token(), 0x03);
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
                 // - Maxwell (GM107-GM206) / Pascal (GP100-GP108) -> pre-GSP legacy_hal bring-up & runtime.
                 // - Volta (GV100) -> existing pre-GSP faithful first-open path (100% unchanged).
                 let boot = lease.boot()?;
+                open_trace_note(lease.pci_token(), 0x04);
                 let boot_id =
                     nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(boot.boot0, boot.boot42);
                 if crate::gsp_bringup::is_gsp_rm_arch(&boot_id) {
@@ -2893,6 +2907,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 if let Some(legacy_profile) =
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
+                    open_trace_note(lease.pci_token(), 0x05);
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
