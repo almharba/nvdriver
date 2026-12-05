@@ -123,6 +123,15 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 | `bringup=9` | Full LS PMU / SEC2 / FECS / GPCCS + golden GR context + reverse-order unload. |
 | `runtime_engines=1` | Full bring-up + persistent runtime engines for `nvidia-smi` / CUDA / UVM. |
 
+> [!NOTE]
+> Per-stage behavior is architecture-dependent. The stages above are implemented on the
+> non-legacy pre-GSP path (`run_first_open_stages`), i.e. Volta `GV100`. Maxwell/Pascal
+> GPUs take `boot_maxwell_pascal_pre_gsp`, where the level only selects the software gate:
+> `bringup=0` stops after the software gate, and **any** `bringup>=1` runs the same pre-GSP
+> sequence (firmware pack → ACR → FECS golden-context size → STAGE 2). On those chips
+> `bringup=2..9` adds no extra steps, so verifying `bringup=1` covers the legacy bring-up;
+> `runtime_engines=1` (Stage 3b) still adds the persistent runtime engines.
+
 ### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
 
 If the GPU was previously bound to `vfio-pci` (for example after running Step 2), release `vfio-pci` and clear its `driver_override` first so `nvidia_rs` can claim the device:
@@ -226,6 +235,14 @@ worker, and its park wait returns immediately (`kernel-open/nvidia/gpu_owner.c:5
 block below resolves this GPU's minor from its own proc page (created at probe,
 `rmapi_node.c:4395`) and opens the session node first; that open starts the runtime worker,
 which parks with the engines live.
+
+> [!IMPORTANT]
+> On bare metal, hand the GPU over from the stock driver completely: after unbinding
+> `0000:01:00.0`, unload `nvidia_uvm nvidia_drm nvidia_modeset nvidia` (`rmmod` them in that
+> order) before `insmod`-ing `nvidia_rs.ko`. Those modules keep `/proc/driver/nvidia`
+> registered, so `nvidia_rs` logs
+> `nvidia_rs: /proc/driver/nvidia already exists; skipping procfs tree`, never creates the
+> GPU proc page this stage reads for `Device Minor`, and the session node cannot be resolved.
 
 ```bash
 # Strict mode: a failed insmod, a missing node, or a failed unbind must stop
