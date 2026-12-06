@@ -42,10 +42,10 @@ struct nv_rs_gpu_owner {
     struct miscdevice open_device;
     bool open_registered;
     bool registered,owns_pci;
-    bool pascal_flush_pending;
-    bool pascal_flush_has_uuid;
-    u32 pascal_flush_gpu_id;
-    u8 pascal_flush_uuid[16];
+    bool detached_cleanup_pending;
+    bool detached_cleanup_has_uuid;
+    u32 detached_cleanup_gpu_id;
+    u8 detached_cleanup_uuid[16];
     struct mutex runtime_lock;
     struct completion runtime_ready;
     struct completion runtime_stop;
@@ -1139,18 +1139,18 @@ static void retry_worker(struct work_struct *work)
 {
     struct nv_rs_gpu_owner *owner = container_of(to_delayed_work(work), struct nv_rs_gpu_owner, retry);
 #ifndef NV_RS_PCI_TEST_EDU
-    if (owner->pascal_flush_pending) {
+    if (owner->detached_cleanup_pending) {
         int reclaim_rc = nv_rs_gpu_retry_reclaim_pascal_flush(owner->pci);
         if (reclaim_rc <= 0) {
             schedule_retry(owner);
             return;
         }
-        owner->pascal_flush_pending = false;
-        if (owner->pascal_flush_gpu_id != U32_MAX &&
-            nv_rs_rmapi_mark_gpu_quiesced(owner->pascal_flush_gpu_id, reclaim_rc == 2,
+        owner->detached_cleanup_pending = false;
+        if (owner->detached_cleanup_gpu_id != U32_MAX &&
+            nv_rs_rmapi_mark_gpu_quiesced(owner->detached_cleanup_gpu_id, reclaim_rc == 2,
                                           (unsigned long)owner->pci) &&
-            owner->pascal_flush_has_uuid)
-            nv_rs_uvm_release_retained_backing_uuid(owner->pascal_flush_uuid);
+            owner->detached_cleanup_has_uuid)
+            nv_rs_uvm_release_retained_backing_uuid(owner->detached_cleanup_uuid);
         /* Hand off the retained driver base reference; may destroy owner. */
         nv_rs_gpu_release_driver(owner->gpu);
         nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
@@ -1354,7 +1354,7 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
 #ifndef NV_RS_PCI_TEST_EDU
     if (owner->pci &&
         !nv_rs_gpu_reclaim_pascal_flush(owner->pci, teardown_ok, pci_quiesce))
-        owner->pascal_flush_pending = true;
+        owner->detached_cleanup_pending = true;
 #endif
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
@@ -1382,13 +1382,14 @@ int nv_rs_gpu_owner_remove_quiesce(struct nv_rs_gpu_owner *owner, bool check_pci
         }
         if (have_uuid)
             nv_rs_uvm_notify_gpu_remove_uuid(local_uuid);
-        if (owner->pascal_flush_pending) {
-            /* Keep this owner alive on cleanup_queue until the detached Pascal/GM107
-             * flush page is safely quiesced + cleared or permanently disconnected. */
-            owner->pascal_flush_has_uuid = have_uuid;
-            owner->pascal_flush_gpu_id = resolved_id;
+        if (owner->detached_cleanup_pending) {
+            /* Keep this owner alive on cleanup_queue until any detached Pascal/GM107
+             * flush page or incomplete engine teardown is safely quiesced or
+             * permanently disconnected. */
+            owner->detached_cleanup_has_uuid = have_uuid;
+            owner->detached_cleanup_gpu_id = resolved_id;
             if (have_uuid)
-                memcpy(owner->pascal_flush_uuid, local_uuid, sizeof(owner->pascal_flush_uuid));
+                memcpy(owner->detached_cleanup_uuid, local_uuid, sizeof(owner->detached_cleanup_uuid));
             schedule_retry(owner);
             return 0;
         }

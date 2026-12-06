@@ -157,6 +157,30 @@ pub const fn is_pri_error(v: u32) -> bool {
     v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
 }
 
+/// Computes the `NV_PMC_ENABLE` (`0x200`) value to write during GM107 boot-failure cleanup
+/// without violating the halt-before-reset order:
+/// - Always holds `fifo_ce_mask` (PFIFO + Copy Engines) in reset.
+/// - Clears PGRAPH bit 12 ONLY when `gr_halted` is `true` (both FECS and GPCCS halts confirmed).
+/// - When `gr_halted` is `false`, preserves bit 12 from `cur_pmc` (or returns `None` if `cur_pmc`
+///   is unreadable or a PRI/bus-loss sentinel so `NV_PMC_ENABLE` is never blindly overwritten).
+#[inline]
+pub const fn gm107_boot_failure_target_pmc(
+    gr_halted: bool,
+    pre_pmc: u32,
+    fifo_ce_mask: u32,
+    cur_pmc: Option<u32>,
+) -> Option<u32> {
+    let base_target = pre_pmc & !(fifo_ce_mask | (1u32 << 12));
+    if gr_halted {
+        Some(base_target)
+    } else {
+        match cur_pmc {
+            Some(cur) if !is_pri_error(cur) => Some(base_target | (cur & (1u32 << 12))),
+            _ => None,
+        }
+    }
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
@@ -2347,6 +2371,50 @@ mod tests {
         assert_eq!(
             program_global_ctx_buffers_gm107(&mut pri_io, &regions, &global_cbs),
             TIMEOUT
+        );
+    }
+
+    #[test]
+    fn gm107_boot_failure_target_pmc_preserves_pgraph_bit_unless_halted() {
+        let pre_pmc: u32 = 0x0010_0001;
+        let fifo_ce_mask: u32 = (1 << 8) | (1 << 6) | (1 << 21);
+
+        // When FECS+GPCCS halts were confirmed, bit 12 and PFIFO/CE are all held in reset.
+        assert_eq!(
+            gm107_boot_failure_target_pmc(
+                true,
+                pre_pmc | (1 << 12) | fifo_ce_mask,
+                fifo_ce_mask,
+                None
+            ),
+            Some(pre_pmc)
+        );
+
+        // When a Falcon halt failed and PGRAPH bit 12 is still set, bit 12 MUST remain set
+        // while PFIFO/CE bits are still cleared so a later retry performs halt-before-reset.
+        let cur_running = pre_pmc | fifo_ce_mask | (1 << 12) | (1 << 16);
+        assert_eq!(
+            gm107_boot_failure_target_pmc(
+                false,
+                pre_pmc | fifo_ce_mask,
+                fifo_ce_mask,
+                Some(cur_running)
+            ),
+            Some(pre_pmc | (1 << 12))
+        );
+
+        // When halt failed and NV_PMC_ENABLE cannot be read cleanly, refuse to write 0x200.
+        assert_eq!(
+            gm107_boot_failure_target_pmc(false, pre_pmc, fifo_ce_mask, None),
+            None
+        );
+        assert_eq!(
+            gm107_boot_failure_target_pmc(false, pre_pmc, fifo_ce_mask, Some(u32::MAX)),
+            None
+        );
+        assert_eq!(
+            gm107_boot_failure_target_pmc(false, pre_pmc, fifo_ce_mask, Some(0xbadf_5040)),
+            None
         );
     }
 }

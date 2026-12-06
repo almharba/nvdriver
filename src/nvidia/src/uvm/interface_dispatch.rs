@@ -3143,6 +3143,68 @@ impl UvmInterfaceRegistry {
         n
     }
 
+    /// Collects every distinct `gpu_id` tagged with `uuid` that still owns an in-use
+    /// `GpfifoVaPool`, a `teardown_failed` channel, or a `free_pending` hardware allocation
+    /// (including retired `gpu_id`s after a same-UUID rebind). Returns `(count, overflow)`.
+    #[inline(never)]
+    pub fn pending_gpu_ids_for_uuid(
+        &self,
+        uuid: &[u8; 16],
+        out: &mut [u32; MAX_UVM_GPUS],
+    ) -> (usize, bool) {
+        let mut n = self.gpfifo_pool_gpu_ids_for_uuid(uuid, out);
+        let mut overflow = false;
+        let mut push_unique = |gid: u32| {
+            if out[..n].contains(&gid) {
+                return;
+            }
+            if n < out.len() {
+                out[n] = gid;
+                n += 1;
+            } else {
+                overflow = true;
+            }
+        };
+        for c in self.channels.iter().flatten() {
+            if c.teardown_failed && self.tsg_gpu_uuid(c.tsg_handle) == Some(*uuid) {
+                push_unique(c.hw_gpu_id);
+            }
+        }
+        for a in self.allocs.iter().flatten() {
+            if a.hw_mapped && a.free_pending && self.vas_gpu_uuid(a.va_space_handle) == Some(*uuid)
+            {
+                push_unique(a.hw_mapped_gpu_id);
+            }
+        }
+        (n, overflow)
+    }
+
+    /// Purges retired bindings and the current binding for `uuid` via `purge_gpu`, returning
+    /// `true` ONLY when BOTH the current `gpu_id` AND every retired `gpu_id` (carrying an
+    /// in-use GPFIFO pool, `teardown_failed` channel, or `free_pending` hardware allocation for
+    /// `uuid`) confirm quiescence. Still invokes `purge_gpu` for every retired `gpu_id` and for
+    /// the current `gpu_id` so already-quiesced IDs are reclaimed immediately.
+    #[inline(never)]
+    pub fn purge_uuid_quiesced_bindings<F: FnMut(&mut Self, u32) -> bool>(
+        &mut self,
+        uuid: &[u8; 16],
+        mut purge_gpu: F,
+    ) -> bool {
+        let current_gid = self.gpu_id_by_uuid(uuid);
+        let mut ids = [0u32; MAX_UVM_GPUS];
+        let (n_ids, overflow) = self.pending_gpu_ids_for_uuid(uuid, &mut ids);
+        let mut retired_gpus_quiesced = !overflow;
+        for &old_gid in &ids[..n_ids] {
+            if Some(old_gid) != current_gid && !purge_gpu(self, old_gid) {
+                retired_gpus_quiesced = false;
+            }
+        }
+        let Some(gid) = current_gid else {
+            return false;
+        };
+        purge_gpu(self, gid) && retired_gpus_quiesced
+    }
+
     /// Purges unconfirmed GPFIFO VA reservations (and releases emptied pool slots) for every
     /// `GpfifoVaPool` tagged with `uuid` whose owning `gpu_id` satisfies `is_quiesced(gpu_id)`.
     #[inline(never)]
@@ -6428,5 +6490,82 @@ mod tests {
         assert_eq!(va20, GPFIFO_VA_BASE);
         assert!(reg.free_internal_gpu_va(20, va20, 0x1000));
         assert!(reg.gpfifo_pool(20).is_none());
+    }
+
+    #[test]
+    fn purge_uuid_quiesced_bindings_requires_every_retired_gpu_id_quiesced() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x77u8; 16];
+        let gm107 = crate::gpu::legacy_hal::chip::profile_for_chip(
+            crate::gpu::legacy_hal::chip::ChipId::Gm107,
+        );
+        reg.register_live_legacy_gpu(
+            10,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        let va10 = reg.alloc_internal_gpu_va(10, 0x1000, 0x1000).unwrap();
+        assert!(reg.retain_unconfirmed_gpfifo_va(10, va10, 0x1000));
+
+        // Rebind same UUID to gpu_id=20 while retired gpu_id=10 still has an unconfirmed GPFIFO VA.
+        reg.mark_gpu_removing(&uuid);
+        reg.register_live_legacy_gpu(
+            20,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x2000,
+            0xbb00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        let va20 = reg.alloc_internal_gpu_va(20, 0x1000, 0x1000).unwrap();
+        assert!(reg.retain_unconfirmed_gpfifo_va(20, va20, 0x1000));
+
+        // When current gpu_id=20 is quiesced but retired gpu_id=10 is NOT quiesced:
+        // - gpu_id=20 IS still purged;
+        // - gpu_id=10 remains protected;
+        // - aggregate result MUST be `false` so UUID-tagged bridge backing is not freed early.
+        let mut visited = [0u32; 4];
+        let mut n_visited = 0usize;
+        let all_ok = reg.purge_uuid_quiesced_bindings(&uuid, |iface, gid| {
+            visited[n_visited] = gid;
+            n_visited += 1;
+            if gid == 20 {
+                let _ = iface.purge_unconfirmed_gpfifo_vas(gid);
+                true
+            } else {
+                false
+            }
+        });
+        assert!(!all_ok);
+        assert_eq!(&visited[..n_visited], &[10, 20]);
+        assert!(reg.gpfifo_pool(20).is_none());
+        assert!(reg.gpfifo_pool(10).is_some());
+
+        // Once retired gpu_id=10 also confirms quiescence, aggregate result becomes `true`.
+        n_visited = 0;
+        let all_ok = reg.purge_uuid_quiesced_bindings(&uuid, |iface, gid| {
+            visited[n_visited] = gid;
+            n_visited += 1;
+            let _ = iface.purge_unconfirmed_gpfifo_vas(gid);
+            true
+        });
+        assert!(all_ok);
+        assert_eq!(&visited[..n_visited], &[10, 20]);
+        assert!(reg.gpfifo_pool(10).is_none());
     }
 }

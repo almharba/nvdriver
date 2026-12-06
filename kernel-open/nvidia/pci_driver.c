@@ -312,7 +312,11 @@ static void nv_rs_remove(struct pci_dev *pdev)
     pci_set_drvdata(pdev, NULL);
 #ifndef NV_RS_PCI_TEST_EDU
     /* Stop and drain any bridge BAR0 poller targeting this GPU BEFORE
-     * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0. */
+     * nv_rs_gpu_owner_remove_quiesce drops the PCI lease and unmaps BAR0.
+     * When incomplete teardown or a retained Pascal/GM107 flush page remains on
+     * a still-connected GPU, nv_rs_gpu_owner_remove_quiesce retains a binding-
+     * scoped retry owner and returns 0 so retry_worker finishes teardown before
+     * marking quiesced and releasing retained UVM backing. */
     if (has_uuid)
         nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
     pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, true, &gpu_id, gpu_uuid, &has_uuid);

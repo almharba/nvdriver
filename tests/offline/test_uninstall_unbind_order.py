@@ -3,6 +3,7 @@
 Only shell ordering is tested. The fake operations do not establish that a GPU
 can actually be unbound or that kernel references are released.
 """
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -170,6 +171,241 @@ class UninstallUnbindOrder(unittest.TestCase):
     def test_dangling_device_entry_is_not_unbound(self):
         ops, _ = self.exercise(modules=[CORE], devices=('0000:01:00.0',), dangling=True)
         self.assertEqual(ops, ['unbind:0000:01:00.0', 'rmmod:nvidia_rs'])
+
+
+INSTALL_HOOKS = r'''
+make() {
+    mkdir -p kernel-open kernel-open/uvm_bridge kernel-open/modeset_bridge
+    touch kernel-open/nvidia_rs.ko
+    printf 'make:%s\n' "$*" >> /work/events
+}
+mokutil() { return 1; }
+lsmod() { cat /work/modules; }
+mountpoint() { return 1; }
+modinfo() {
+    case "$*" in
+        "-n nvidia_rs") echo /lib/modules/fake/updates/nvdriver/nvidia_rs.ko ;;
+        "-F srcversion kernel-open/nvidia_rs.ko") echo deadbeef01234567 ;;
+        *) return 0 ;;
+    esac
+}
+sudo() {
+    case "$1" in
+        systemctl) printf 'service:%s\n' "$*" >> /work/events ;;
+        tee)
+            local data; data=$(cat)
+            case "$2" in
+                /sys/bus/pci/drivers/nvidia_rs/unbind)
+                    printf 'unbind:%s\n' "$data" >> /work/events ;;
+                *) printf 'tee:%s\n' "$2" >> /work/events ;;
+            esac ;;
+        rmmod)
+            printf 'rmmod:%s\n' "$2" >> /work/events
+            grep -v "^$2 " /work/modules > /work/modules.next || true
+            mv /work/modules.next /work/modules ;;
+        install)
+            if [ "$2" = "-d" ]; then
+                return 0
+            fi
+            printf 'install:%s->%s\n' "$4" "$5" >> /work/events ;;
+        depmod|modprobe|udevadm|bash)
+            printf 'cmd:%s\n' "$*" >> /work/events ;;
+        *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
+    esac
+}
+'''
+
+
+def _load_fw_extractor():
+    spec = importlib.util.spec_from_file_location(
+        'extract_gv100_firmware', ROOT / 'tools/extract_gv100_firmware.py'
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_fw_pack(has_gm107_netlist: bool) -> bytes:
+    mod = _load_fw_extractor()
+    recs = [{
+        'descriptor': 0x11432b8,
+        'bundle': 0,
+        'tag': 0,
+        'decoded_size': 16,
+        'stored_bytes': 16,
+        'flags': 0,
+        'stored': b'\x01' * 16,
+    }]
+    if has_gm107_netlist:
+        recs.append({
+            'descriptor': mod.GM107_NETLIST_DESCRIPTOR,
+            'bundle': 0,
+            'tag': 0,
+            'decoded_size': 32,
+            'stored_bytes': 32,
+            'flags': 0,
+            'stored': b'\x02' * 32,
+        })
+    return mod.pack_container(recs)
+
+
+@unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
+class InstallGm107FirmwareOrder(unittest.TestCase):
+    def exercise(self, pci_device_id='0x1380', stage_gm20x=None, sys_gm20x=None,
+                 stage_gv100=True, has_source=False, refresh_ok=True):
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            # Fake sysfs PCI device + bound nvidia_rs driver + loaded module srcversion.
+            dev_dir = work / 'sys/bus/pci/devices/0000:01:00.0'
+            dev_dir.mkdir(parents=True)
+            (dev_dir / 'vendor').write_text('0x10de\n')
+            (dev_dir / 'device').write_text(f'{pci_device_id}\n')
+            drv_dir = work / 'sys/bus/pci/drivers/nvidia_rs'
+            drv_dir.mkdir(parents=True)
+            (drv_dir / '0000:01:00.0').mkdir()
+            mod_dir = work / 'sys/module/nvidia_rs'
+            mod_dir.mkdir(parents=True)
+            (mod_dir / 'srcversion').write_text('deadbeef01234567\n')
+
+            fw_stage = work / 'target/firmware/nvidia-rs/580.178.04'
+            fw_stage.mkdir(parents=True)
+            if stage_gv100:
+                (fw_stage / 'gv100.fw').write_bytes(_make_fw_pack(False))
+            if stage_gm20x is not None:
+                (fw_stage / 'gm20x.fw').write_bytes(stage_gm20x)
+
+            sys_fw_root = work / 'lib_firmware'
+            sys_fw_dir = sys_fw_root / 'nvidia-rs/580.178.04'
+            sys_fw_dir.mkdir(parents=True)
+            if sys_gm20x is not None:
+                (sys_fw_dir / 'gm20x.fw').write_bytes(sys_gm20x)
+
+            src_root = work / 'usr_src'
+            src_root.mkdir()
+            if has_source:
+                cand_dir = src_root / 'nvidia-580.178.04/nvidia'
+                cand_dir.mkdir(parents=True)
+                (cand_dir / 'nv-kernel.o_binary').write_bytes(b'stub-rm-object')
+
+            (work / 'valid_gm20x.fw').write_bytes(_make_fw_pack(True))
+            (work / 'modules').write_text('nvidia_rs 4096 0\n')
+            (work / 'hooks.sh').write_text(INSTALL_HOOKS)
+            (work / 'events').touch()
+            shutil.copyfile(ROOT / 'install.sh', work / 'install.sh')
+            (work / 'tools').mkdir()
+            shutil.copyfile(ROOT / 'tools/extract_gv100_firmware.py',
+                            work / 'tools/real_extract.py')
+            wrapper = (
+                '#!/usr/bin/env python3\n'
+                'import os, shutil, subprocess, sys\n'
+                'if "--has-descriptor" in sys.argv:\n'
+                '    raise SystemExit(subprocess.call([sys.executable, '
+                '"/work/tools/real_extract.py", *sys.argv[1:]]))\n'
+                'family = sys.argv[sys.argv.index("--family") + 1] if "--family" in sys.argv else "gv100"\n'
+                'cand = sys.argv[sys.argv.index("--rm-object") + 1]\n'
+                'with open("/work/events", "a") as fh:\n'
+                '    fh.write(f"extract:{family}:{cand}\\n")\n'
+                'if os.environ.get("REFRESH_OK") != "1":\n'
+                '    raise SystemExit(1)\n'
+                'os.makedirs("/work/target/firmware/nvidia-rs/580.178.04", exist_ok=True)\n'
+                'if family in ("all", "gm20x"):\n'
+                '    shutil.copyfile("/work/valid_gm20x.fw", '
+                '"/work/target/firmware/nvidia-rs/580.178.04/gm20x.fw")\n'
+            )
+            (work / 'tools/extract_gv100_firmware.py').write_text(wrapper)
+
+            command = [
+                shutil.which('bwrap'), '--unshare-all', '--die-with-parent',
+                '--cap-drop', 'ALL', '--ro-bind', '/usr', '/usr',
+                '--ro-bind', str(src_root), '/usr/src',
+                '--ro-bind', str(sys_fw_root), '/usr/lib/firmware',
+                '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/sbin', '/sbin',
+                '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+                '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp',
+                '--bind', str(work), '/work',
+                '--ro-bind', str(work / 'sys'), '/sys',
+                '--chdir', '/work',
+                '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
+                '--setenv', 'BASH_ENV', '/work/hooks.sh',
+                '--setenv', 'BUILD_BRIDGES', '0',
+                '--setenv', 'CONFIGURE_MODPROBE', '0',
+                '--setenv', 'CONFIGURE_UDEV', '0',
+                '--setenv', 'BIND_DEV_NODES', '0',
+                '--setenv', 'UNLOAD_STOCK', '0',
+                '--setenv', 'SKIP_VOLTA_FOREVER', '1',
+                '--setenv', 'REFRESH_OK', '1' if refresh_ok else '0',
+                '/bin/bash', '/work/install.sh',
+            ]
+            proc = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            events = (work / 'events').read_text().splitlines()
+            self.assertFalse([e for e in events if e.startswith('unexpected:')], events)
+            return proc.returncode, events, proc.stderr
+
+    def test_gm107_stale_firmware_without_source_aborts_before_unbind(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('0x1147e08', stderr)
+        self.assertIn('Existing driver was left untouched', stderr)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))], events)
+
+    def test_gm107_stale_firmware_with_failed_refresh_aborts_before_unbind(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x13bd',
+            stage_gm20x=_make_fw_pack(False),
+            has_source=True,
+            refresh_ok=False,
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertIn('0x1147e08', stderr)
+        self.assertTrue(any(e.startswith('extract:gm20x:') for e in events), events)
+        self.assertFalse([e for e in events if e.startswith(('unbind:', 'rmmod:', 'install:'))], events)
+
+    def test_gm107_stale_firmware_refreshes_before_unbind_and_installs(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            stage_gm20x=_make_fw_pack(False),
+            has_source=True,
+            refresh_ok=True,
+        )
+        self.assertEqual(rc, 0, stderr)
+        ext_idx = next(i for i, e in enumerate(events) if e.startswith('extract:gm20x:'))
+        unbind_idx = events.index('unbind:0000:01:00.0')
+        rmmod_idx = events.index('rmmod:nvidia_rs')
+        self.assertLess(ext_idx, unbind_idx)
+        self.assertLess(unbind_idx, rmmod_idx)
+        self.assertIn(
+            'install:target/firmware/nvidia-rs/580.178.04/gm20x.fw->/lib/firmware/nvidia-rs/580.178.04/gm20x.fw',
+            events,
+        )
+
+    def test_gm107_valid_system_firmware_preserves_it_over_stale_stage(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1380',
+            stage_gm20x=_make_fw_pack(False),
+            sys_gm20x=_make_fw_pack(True),
+            has_source=False,
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertFalse(any('gm20x.fw' in e and e.startswith('install:') for e in events), events)
+
+    def test_non_gm107_host_skips_copying_stale_gm20x_pack(self):
+        rc, events, stderr = self.exercise(
+            pci_device_id='0x1db5',
+            stage_gm20x=_make_fw_pack(False),
+            has_source=False,
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn(
+            'install:target/firmware/nvidia-rs/580.178.04/gv100.fw->/lib/firmware/nvidia-rs/580.178.04/gv100.fw',
+            events,
+        )
+        self.assertFalse(any('gm20x.fw' in e and e.startswith('install:') for e in events), events)
+
 
 if __name__ == '__main__':
     unittest.main()

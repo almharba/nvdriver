@@ -39,6 +39,9 @@ int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 void nv_rs_pci_retain_pascal_flush(struct nv_rs_pci *pci, u32 flush_reg,
                                    u32 gm107_clear_mask, bool gm107_halt_gr,
                                    bool teardown_ready);
+void nv_rs_pci_retain_detached_teardown(struct nv_rs_pci *pci,
+                                        u32 gm107_clear_mask, bool gm107_halt_gr,
+                                        bool teardown_ready);
 int nv_rs_pci_drain_removed_pascal_flush(struct nv_rs_pci *pci, u32 flush_reg,
                                          u32 gm107_clear_mask, bool gm107_halt_gr,
                                          bool teardown_ready);

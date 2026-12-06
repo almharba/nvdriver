@@ -2220,14 +2220,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_retry_incomplete_teardown(
         if gpu_id == u32::MAX {
             return false;
         }
+        let pci_token = pci as usize;
         with_rmapi_node_lock(|| {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let gm107_ok = engines.clear_gm107_quarantine(gpu_id, pci).is_ok();
-            let teardown_ok = engines.retry_incomplete_teardown(gpu_id, pci);
-            if teardown_ok && engines.is_gpu_confirmed_quiesced(gpu_id) {
+            let _ = engines.clear_gm107_quarantine(gpu_id, pci);
+            let _ = engines.retry_incomplete_teardown(gpu_id, pci);
+            if engines.is_gpu_confirmed_quiesced(gpu_id) {
                 purge_quiesced_retired_rm_channels_locked(gpu_id);
             }
-            teardown_ok && gm107_ok
+            engines.by_gpu_for_pci(gpu_id, pci_token).is_none()
+                && !engines.has_non_gm107_pending_teardown_for_pci(gpu_id, pci_token)
+                && !engines.has_quiesce_record_pending_for_pci(gpu_id, pci_token)
+                && engines.gm107_quarantine_req_for_pci(gpu_id, pci_token).is_empty()
         })
     }
 }

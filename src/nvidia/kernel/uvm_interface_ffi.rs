@@ -20,7 +20,7 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
 use nv_rs_core::uvm::interface_dispatch::{
-    UvmGpuPlatformInfo, UvmInterfaceRegistry, VasCleanupRoots, MAX_UVM_CHANNELS, MAX_UVM_GPUS,
+    UvmGpuPlatformInfo, UvmInterfaceRegistry, VasCleanupRoots, MAX_UVM_CHANNELS,
     NV_ERR_NOT_SUPPORTED,
 };
 
@@ -321,8 +321,10 @@ pub(crate) unsafe fn purge_quiesced_gpu_by_id(gpu_id: u32) -> bool {
 
 /// Atomically verifies confirmed quiescence under `nv_rs_rm_api_lock`, purges stale
 /// `teardown_failed` channels, unconfirmed GPFIFO VAs, retained `free_pending` hardware
-/// allocations, and `retire_pending` RM channels for that GPU, and retries any pending
-/// engine-owned VAS destroys BEFORE quarantined backing is freed.
+/// allocations, and `retire_pending` RM channels for that GPU (and any retired `gpu_id`
+/// bindings still tagged with `uuid`), and retries any pending engine-owned VAS destroys
+/// BEFORE quarantined backing is freed. Returns `true` ONLY when both the current GPU and
+/// every retired binding tagged with `uuid` confirm quiescence.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
@@ -331,21 +333,9 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [
             return false;
         }
         let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        let current_gid = iface.gpu_id_by_uuid(&*uuid);
-        // Reclaim any retired `gpu_id` GPFIFO pools / channels / allocs that were tagged with
-        // `uuid` before a same-UUID rebind overwrote `desc.gpu_id` with a newer ID.
-        let mut pool_ids = [0u32; MAX_UVM_GPUS];
-        let n_pools = iface.gpfifo_pool_gpu_ids_for_uuid(&*uuid, &mut pool_ids);
-        for &old_gid in &pool_ids[..n_pools] {
-            if Some(old_gid) != current_gid {
-                let _ = purge_quiesced_gpu_locked(iface, old_gid);
-            }
-        }
-        let Some(gid) = current_gid else {
-            return false;
-        };
-        purge_quiesced_gpu_locked(iface, gid)
+        iface_mut().purge_uuid_quiesced_bindings(&*uuid, |iface, gid| {
+            purge_quiesced_gpu_locked(iface, gid)
+        })
     }
 }
 

@@ -204,11 +204,39 @@ int main(void){
   p.dev.locked=false;
   CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EBUSY);
   p.driver=NULL;
+  /* Simulate Linux pci_device_remove() setting cached current_state=PCI_UNKNOWN
+   * while hardware PMCSR remains in D0 with MEM decode enabled. */
+  p.pm_cap=0x60;
+  p.current_state=PCI_UNKNOWN;
+  p.pmcsr=0;
+  /* Refusal checks when unbound D0 / MEM decode cannot be confirmed. */
+  p.pmcsr=PCI_D3hot;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.pmcsr=U16_MAX;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.pmcsr=0;p.pmcsr_read_error=-EIO;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.pmcsr_read_error=0;p.mem_disabled=true;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.mem_disabled=false;p.current_state=PCI_D3cold;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.current_state=PCI_D3hot;p.pm_cap=0;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.current_state=PCI_UNKNOWN;p.vendor_read_error=-EIO;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EIO && !p.dev.locked);
+  p.vendor_read_error=0;p.pm_cap=0x60;
   /* Retry 1: engine teardown still fails -> stays retained, unlocks cleanly. */
   CHECK(nv_rs_pci_removed_teardown_begin(lease)==0 && p.dev.locked);
   CHECK(nv_rs_pci_read32(lease,0x200u,&rv)==-ENODEV);
   CHECK(nv_rs_pci_read32_removed(lease,0x200u,&rv)==0 && rv==(gm107_mask|(1u<<16)));
   CHECK(nv_rs_pci_write32_removed(lease,0x4u,0xdeadbeefu)==0 && mmio[1]==0xdeadbeefu);
+  /* Dropping MEM decode or D0 mid-teardown refuses removed MMIO with -EIO. */
+  p.mem_disabled=true;
+  CHECK(nv_rs_pci_read32_removed(lease,0x200u,&rv)==-EIO);
+  p.mem_disabled=false;
+  p.pmcsr=PCI_D3hot;
+  CHECK(nv_rs_pci_write32_removed(lease,0x4u,0x11223344u)==-EIO && mmio[1]==0xdeadbeefu);
+  p.pmcsr=0;
   CHECK(nv_rs_pci_removed_teardown_end_and_drain(lease,0x100c10u,gm107_mask,true,false)==-EBUSY);
   CHECK(!p.dev.locked && nv_rs_pci_read32_removed(lease,0x200u,&rv)==-ENODEV);
   CHECK(mmio[0x100c10u/4u]==0x1234u && p.master);
@@ -216,21 +244,92 @@ int main(void){
   p.driver=&own;
   CHECK(nv_rs_pci_open(&p,&second_lease)==-EBUSY && !second_lease);
   p.driver=NULL;
-  /* Retry 2: engine teardown succeeds (teardown_ready=true), but FECS/GPCCS do not
-   * report HALTED -> must fail -EIO and leave flush register untouched. */
+  /* Retry 2: engine teardown succeeds (teardown_ready=true), but neither FECS nor
+   * GPCCS reports HALTED -> must fail -EIO and leave flush register and PMC reset
+   * bits untouched. */
   CHECK(nv_rs_pci_removed_teardown_begin(lease)==0);
   CHECK(nv_rs_pci_removed_teardown_end_and_drain(lease,0x100c10u,gm107_mask,true,true)==-EIO);
   CHECK(!p.dev.locked && mmio[0x409614u/4u]==0x70u && mmio[0x100c10u/4u]==0x1234u);
-  /* Retry 3: FECS and GPCCS report HALTED -> drain confirms halt + PMC reset +
-   * DMA quiesce + flush clear, and releases cleanly. */
+  CHECK((mmio[0x200u/4u]&gm107_mask)==gm107_mask);
+  /* Direct drain must also refuse non-D0 / disabled MEM decode on an unbound device. */
+  p.pmcsr=PCI_D3hot;
+  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,gm107_mask,true,true)==-EIO);
+  p.pmcsr=0;p.mem_disabled=true;
+  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,gm107_mask,true,true)==-EIO);
+  p.mem_disabled=false;
+  /* Retry 2b: only FECS reports HALTED (bit 4) -> must still fail -EIO and leave
+   * flush register and PMC reset bits unchanged. */
+  mmio[0x409100u/4u]=0x10u;
+  mmio[0x41a100u/4u]=0x00u;
+  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,gm107_mask,true,true)==-EIO);
+  CHECK(mmio[0x100c10u/4u]==0x1234u && (mmio[0x200u/4u]&gm107_mask)==gm107_mask);
+  /* Retry 2c: only GPCCS reports HALTED (bit 4) -> must still fail -EIO and leave
+   * flush register and PMC reset bits unchanged. */
+  mmio[0x409100u/4u]=0x00u;
+  mmio[0x41a100u/4u]=0x10u;
+  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,gm107_mask,true,true)==-EIO);
+  CHECK(mmio[0x100c10u/4u]==0x1234u && (mmio[0x200u/4u]&gm107_mask)==gm107_mask);
+  /* Retry 3: both FECS and GPCCS report HALTED -> drain confirms halt + PMC reset
+   * + DMA quiesce + flush clear while current_state==PCI_UNKNOWN, and releases cleanly. */
   mmio[0x409100u/4u]=0x50u;
   mmio[0x41a100u/4u]=0x50u;
   CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,gm107_mask,true,true)==0);
   CHECK((mmio[0x200u/4u]&gm107_mask)==0u && mmio[0x100c10u/4u]==0u && !p.master);
   nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
-  p.driver=&own;
+  p.driver=&own;p.current_state=PCI_D0;
   CHECK(!nv_rs_pci_open(&p,&second_lease));
   nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
  }
+ /* Non-flush-page detached teardown retry (e.g. GV100 runlist drain timeout on
+  * remove with no Pascal flush page): retains BAR0/module pin, blocks premature
+  * rebind until teardown completes, retries via removed BAR0 accessors, confirms
+  * DMA quiesce without touching Pascal flush registers, and releases cleanly. */
+ p=initial();p.pcie=true;p.master=true;p.pm_cap=0x60;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ {
+  u32 rv=0;
+  mmio[0x100c10u/4u]=0x5678u;
+  mmio[0x2630u/4u]=0x1u;
+  nv_rs_pci_retain_detached_teardown(lease,0u,false,false);
+  CHECK(fixture_pci_module_refs==1);
+  nv_rs_pci_mark_removed(lease);
+  p.driver=&own;
+  CHECK(nv_rs_pci_open(&p,&second_lease)==-EBUSY && !second_lease);
+  p.driver=NULL;
+  p.current_state=PCI_UNKNOWN;
+  /* Retry 1: teardown still incomplete -> unlocks cleanly and stays retained. */
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==0 && p.dev.locked);
+  CHECK(nv_rs_pci_read32_removed(lease,0x2630u,&rv)==0 && rv==0x1u);
+  CHECK(nv_rs_pci_write32_removed(lease,0x2630u,0u)==0 && mmio[0x2630u/4u]==0u);
+  CHECK(nv_rs_pci_removed_teardown_end_and_drain(lease,0u,0u,false,false)==-EBUSY);
+  CHECK(!p.dev.locked && p.master && mmio[0x100c10u/4u]==0x5678u);
+  /* Retry 2: teardown completes, DMA quiesce confirms (!p.master) while leaving
+   * the Pascal flush register completely untouched. */
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==0);
+  CHECK(nv_rs_pci_removed_teardown_end_and_drain(lease,0u,0u,false,true)==0);
+  CHECK(!p.dev.locked && !p.master && mmio[0x100c10u/4u]==0x5678u);
+  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+  p.driver=&own;p.current_state=PCI_D0;
+  CHECK(!nv_rs_pci_open(&p,&second_lease));
+  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
+ }
+ /* Rebind recovery and disconnect completion for non-flush-page detached teardown. */
+ p=initial();p.pcie=true;p.master=true;p.pm_cap=0x60;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_detached_teardown(lease,0u,false,true);
+ nv_rs_pci_mark_removed(lease);
+ p.driver=&own;p.current_state=PCI_UNKNOWN;
+ /* Probe's nv_rs_pci_recover_retained drains DMA and returns -EAGAIN so worker finishes. */
+ CHECK(nv_rs_pci_open(&p,&second_lease)==-EAGAIN && !second_lease && !p.master);
+ CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0u,0u,false,true)==0);
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ p.current_state=PCI_D0;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_detached_teardown(lease,0u,false,false);
+ nv_rs_pci_mark_removed(lease);
+ p.driver=NULL;p.disconnected=true;
+ CHECK(nv_rs_pci_removed_teardown_begin(lease)==2);
+ CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0u,0u,false,false)==2);
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

@@ -46,6 +46,10 @@ sb_enabled() { mokutil --sb-state 2>/dev/null | grep -q 'SecureBoot enabled'; }
 # mokutil exits non-zero when the key IS enrolled; under pipefail a plain pipeline would read as "not enrolled"
 mok_enrolled() { local out; out=$(mokutil --test-key "$MOK_DER" 2>/dev/null || true); grep -q 'is already enrolled' <<<"$out"; }
 
+GM107_NETLIST_DESC=0x1147e08
+GM20X_STAGE_FW=target/firmware/nvidia-rs/580.178.04/gm20x.fw
+GM20X_SYS_FW=/lib/firmware/nvidia-rs/580.178.04/gm20x.fw
+
 has_volta_gpu() {
   local dev vendor id
   for dev in /sys/bus/pci/devices/*; do
@@ -58,6 +62,44 @@ has_volta_gpu() {
         return 0
         ;;
     esac
+  done
+  return 1
+}
+
+has_gm107_gpu() {
+  local dev vendor id
+  for dev in /sys/bus/pci/devices/*; do
+    [ -r "$dev/vendor" ] && [ -r "$dev/device" ] || continue
+    vendor=$(<"$dev/vendor")
+    [ "$vendor" = "0x10de" ] || continue
+    id=$(<"$dev/device")
+    case "${id,,}" in
+      0x1380|0x1381|0x1382|0x1390|0x1391|0x1392|0x1393|0x1398|0x1399|0x139a|0x139b|0x139c|0x139d|0x13b0|0x13b1|0x13b2|0x13b3|0x13b4|0x13b6|0x13b9|0x13ba|0x13bb|0x13bc|0x13bd)
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+gm107_fw_valid() {
+  [ -f "$1" ] && [ -f tools/extract_gv100_firmware.py ] && \
+    python3 tools/extract_gv100_firmware.py --has-descriptor "$1" "$GM107_NETLIST_DESC" >/dev/null 2>&1
+}
+
+extract_pre_gsp_family() {
+  local family=$1 label=$2 cand
+  for cand in \
+    /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
+    /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
+    /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
+    if [ -r "$cand" ]; then
+      echo "$label from $cand ..."
+      if python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family"; then
+        return 0
+      fi
+      echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
+    fi
   done
   return 1
 }
@@ -172,6 +214,45 @@ if sb_enabled; then
   done
 fi
 
+echo "== prepare firmware =="
+# Extract/refresh packed pre-GSP firmware (GV100 / Maxwell / Pascal) BEFORE unbinding or
+# unloading the running driver so a missing or stale GM107 pack fails cleanly without
+# disrupting the live GPU driver.
+SKIP_STALE_GM20X_COPY=0
+if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
+  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
+    extract_pre_gsp_family all "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal)" || true
+  fi
+  if [ -f "$GM20X_STAGE_FW" ] && ! gm107_fw_valid "$GM20X_STAGE_FW"; then
+    extract_pre_gsp_family gm20x "Refreshing stale gm20x.fw (missing GM107 netlist $GM107_NETLIST_DESC)" || true
+  elif has_gm107_gpu && ! gm107_fw_valid "$GM20X_STAGE_FW" && ! gm107_fw_valid "$GM20X_SYS_FW"; then
+    extract_pre_gsp_family gm20x "Extracting gm20x.fw (with GM107 netlist $GM107_NETLIST_DESC)" || true
+  fi
+fi
+if [ -f "$GM20X_STAGE_FW" ] && ! gm107_fw_valid "$GM20X_STAGE_FW"; then
+  SKIP_STALE_GM20X_COPY=1
+fi
+if has_gm107_gpu; then
+  gm107_ready=0
+  if [ "$SKIP_STALE_GM20X_COPY" = "0" ] && gm107_fw_valid "$GM20X_STAGE_FW"; then
+    gm107_ready=1
+  elif gm107_fw_valid "$GM20X_SYS_FW"; then
+    gm107_ready=1
+  fi
+  if [ "$gm107_ready" != "1" ]; then
+    echo "ABORT: GM107 GPU detected, but gm20x.fw is missing or stale (missing required GM107 nonsecure FECS/GPCCS netlist descriptor $GM107_NETLIST_DESC)." >&2
+    echo "       Existing driver was left untouched. Provide the 580.178.04 nv-kernel.o_binary and run:" >&2
+    echo "       python3 tools/extract_gv100_firmware.py --rm-object /path/to/580.178.04/nv-kernel.o_binary --family gm20x" >&2
+    echo "       (or place it under /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary and rerun ./install.sh)." >&2
+    exit 1
+  fi
+  if [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
+    echo "WARN: staged $GM20X_STAGE_FW is missing GM107 netlist $GM107_NETLIST_DESC; preserving valid $GM20X_SYS_FW." >&2
+  fi
+elif [ "$SKIP_STALE_GM20X_COPY" = "1" ]; then
+  echo "WARN: staged $GM20X_STAGE_FW is missing GM107 netlist $GM107_NETLIST_DESC and could not be refreshed; skipping copy of stale gm20x.fw." >&2
+fi
+
 echo "== unload =="
 PERSISTENCED_WAS_ACTIVE=0
 if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
@@ -216,41 +297,14 @@ if grep -q '^nvidia_rs ' <<<"$module_list"; then
 fi
 
 echo "== install =="
-# Auto-extract packed pre-GSP firmware (GV100 / Maxwell / Pascal) from the local
-# 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
-if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
-  if [ ! -f target/firmware/nvidia-rs/580.178.04/gv100.fw ]; then
-    for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        echo "Extracting pre-GSP firmware packs (GV100 + Maxwell/Pascal) from $cand ..."
-        python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family all || \
-          echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
-        break
-      fi
-    done
-  elif ! python3 tools/extract_gv100_firmware.py --has-descriptor target/firmware/nvidia-rs/580.178.04/gm20x.fw 0x1147e08; then
-    for cand in \
-      /usr/src/nvidia-srv-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary \
-      /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
-      if [ -r "$cand" ]; then
-        echo "Refreshing stale gm20x.fw (missing GM107 netlist 0x1147e08) from $cand ..."
-        if python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family gm20x; then
-          break
-        fi
-        echo "WARN: firmware extraction from $cand did not match 580.178.04 digest; continuing." >&2
-      fi
-    done
-  fi
-fi
 # Install any extracted ROM/firmware packs (tools/extract_gv100_firmware.py writes
 # under target/firmware) so first-open PMU/SEC2 bring-up finds them.
 if [ -d target/firmware/nvidia-rs ]; then
   for fw in target/firmware/nvidia-rs/*/*.fw; do
     [ -e "$fw" ] || continue
+    if [ "$SKIP_STALE_GM20X_COPY" = "1" ] && [ "$fw" = "$GM20X_STAGE_FW" ]; then
+      continue
+    fi
     rel=${fw#target/firmware/}
     sudo install -d -m 0755 "/lib/firmware/$(dirname "$rel")"
     sudo install -m 0644 "$fw" "/lib/firmware/$rel"

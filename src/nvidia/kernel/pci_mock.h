@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
@@ -15,9 +16,19 @@ typedef uint64_t resource_size_t;
 #define GFP_KERNEL 0
 #define IORESOURCE_MEM 0x200
 #define IORESOURCE_UNSET 0x20000000UL
+#define PCI_VENDOR_ID 0x00
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x02
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_PM_CTRL 4
+#define PCI_PM_CTRL_STATE_MASK 0x0003
+typedef int pci_power_t;
+#define PCI_D0 0
+#define PCI_D1 1
+#define PCI_D2 2
+#define PCI_D3hot 3
+#define PCI_D3cold 4
+#define PCI_UNKNOWN 5
 #define PCI_EXP_DEVSTA 0x0a
 #define PCI_EXP_DEVSTA_TRPND 0x20
 #define U16_MAX UINT16_MAX
@@ -75,9 +86,11 @@ struct resource {struct resource *child; resource_size_t start,len; unsigned lon
 struct pci_host_bridge {bool preserve_config;};
 #endif
 struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
-bool pcie, pending_timeout;
-int command_read_error, device_status_read_error;
-u16 device_status;
+bool pcie, pending_timeout, mem_disabled;
+u8 pm_cap;
+pci_power_t current_state;
+int command_read_error, device_status_read_error, pmcsr_read_error, vendor_read_error;
+u16 device_status, pmcsr;
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource resource[6];
 #endif
@@ -183,9 +196,21 @@ static bool pci_is_pcie(struct pci_dev *p)
 #ifndef NV_RS_PCI_TEST_REBAR
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
-    assert(where == PCI_COMMAND);
-    *value = p->master ? PCI_COMMAND_MASTER : 0;
-    return p->command_read_error;
+    if (where == PCI_COMMAND) {
+        *value = (p->master ? PCI_COMMAND_MASTER : 0) |
+                 (p->mem_disabled ? 0 : PCI_COMMAND_MEMORY);
+        return p->command_read_error;
+    }
+    if (p->pm_cap && where == p->pm_cap + PCI_PM_CTRL) {
+        *value = p->pmcsr;
+        return p->pmcsr_read_error;
+    }
+    if (where == PCI_VENDOR_ID) {
+        *value = (u16)p->vendor;
+        return p->vendor_read_error;
+    }
+    assert(0 && "unexpected pci_read_config_word offset");
+    return -EINVAL;
 }
 #endif
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
