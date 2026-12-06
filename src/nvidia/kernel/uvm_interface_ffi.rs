@@ -20,7 +20,7 @@ use nv_rs_core::uvm::interface_abi::{
     UvmGpuPagingChannelAllocParams, UvmGpuTsgAllocParams, UvmLinkType, UvmPlatformInfo,
 };
 use nv_rs_core::uvm::interface_dispatch::{
-    UvmGpuPlatformInfo, UvmInterfaceRegistry, VasCleanupRoots, MAX_UVM_CHANNELS,
+    UvmGpuPlatformInfo, UvmInterfaceRegistry, VasCleanupRoots, MAX_UVM_CHANNELS, MAX_UVM_GPUS,
     NV_ERR_NOT_SUPPORTED,
 };
 
@@ -82,8 +82,14 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_size: u32,
 ) {
     unsafe {
+        let iface = iface_mut();
+        if let Some(old_gid) = iface.gpu_id_by_uuid(&uuid) {
+            if old_gid != gpu_id {
+                let _ = purge_quiesced_gpu_locked(iface, old_gid);
+            }
+        }
         let dma_limit = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id));
-        let _ = iface_mut().register_live_gv100_gpu(
+        let _ = iface.register_live_gv100_gpu(
             gpu_id,
             uuid,
             pci_device_id,
@@ -120,8 +126,14 @@ pub(crate) unsafe fn register_live_legacy(
     probed_topology: Option<nv_rs_core::uvm::interface_dispatch::LegacyGrTopology>,
 ) {
     unsafe {
+        let iface = iface_mut();
+        if let Some(old_gid) = iface.gpu_id_by_uuid(&uuid) {
+            if old_gid != gpu_id {
+                let _ = purge_quiesced_gpu_locked(iface, old_gid);
+            }
+        }
         let dma_limit = dma_addressable_limit_for_bits(nv_rs_rmapi_gpu_dma_bits(gpu_id));
-        let _ = iface_mut().register_live_legacy_gpu(
+        let _ = iface.register_live_legacy_gpu(
             gpu_id,
             profile,
             uuid,
@@ -271,22 +283,12 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_gpu_uuid_by_id(
     }
 }
 
-/// Atomically verifies confirmed quiescence under `nv_rs_rm_api_lock`, purges stale
-/// `teardown_failed` channels, unconfirmed GPFIFO VAs, retained `free_pending` hardware
-/// allocations, and `retire_pending` RM channels for that GPU, and retries any pending
-/// engine-owned VAS destroys BEFORE quarantined backing is freed.
-#[unsafe(no_mangle)]
+/// Purges stale `teardown_failed` channels, unconfirmed GPFIFO VAs, retained `free_pending`
+/// hardware allocations, `retire_pending` RM channels, and pending engine-owned VAS destroys
+/// for `gid` once confirmed quiesced. Caller holds `nv_rs_rm_api_lock`.
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
+unsafe fn purge_quiesced_gpu_locked(iface: &mut UvmInterfaceRegistry, gid: u32) -> bool {
     unsafe {
-        if uuid.is_null() {
-            return false;
-        }
-        let _guard = LockGuard::acquire();
-        let iface = iface_mut();
-        let Some(gid) = iface.gpu_id_by_uuid(&*uuid) else {
-            return false;
-        };
         if !crate::rmapi_node::is_gpu_confirmed_quiesced(gid) {
             return false;
         }
@@ -303,6 +305,47 @@ pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [
         crate::rmapi_node::purge_quiesced_retired_rm_channels(gid);
         retry_pending_engine_vas_destroys(iface, gid);
         true
+    }
+}
+
+/// Acquires `nv_rs_rm_api_lock` and purges retired UVM state for the exact `gpu_id` (even if
+/// its UUID slot has already rebound to a different `gpu_id`). Caller MUST NOT hold
+/// `nv_rs_rm_api_lock` or `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) unsafe fn purge_quiesced_gpu_by_id(gpu_id: u32) -> bool {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        purge_quiesced_gpu_locked(iface_mut(), gpu_id)
+    }
+}
+
+/// Atomically verifies confirmed quiescence under `nv_rs_rm_api_lock`, purges stale
+/// `teardown_failed` channels, unconfirmed GPFIFO VAs, retained `free_pending` hardware
+/// allocations, and `retire_pending` RM channels for that GPU, and retries any pending
+/// engine-owned VAS destroys BEFORE quarantined backing is freed.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_bridge_purge_quiesced_channels(uuid: *const [u8; 16]) -> bool {
+    unsafe {
+        if uuid.is_null() {
+            return false;
+        }
+        let _guard = LockGuard::acquire();
+        let iface = iface_mut();
+        let current_gid = iface.gpu_id_by_uuid(&*uuid);
+        // Reclaim any retired `gpu_id` GPFIFO pools / channels / allocs that were tagged with
+        // `uuid` before a same-UUID rebind overwrote `desc.gpu_id` with a newer ID.
+        let mut pool_ids = [0u32; MAX_UVM_GPUS];
+        let n_pools = iface.gpfifo_pool_gpu_ids_for_uuid(&*uuid, &mut pool_ids);
+        for &old_gid in &pool_ids[..n_pools] {
+            if Some(old_gid) != current_gid {
+                let _ = purge_quiesced_gpu_locked(iface, old_gid);
+            }
+        }
+        let Some(gid) = current_gid else {
+            return false;
+        };
+        purge_quiesced_gpu_locked(iface, gid)
     }
 }
 

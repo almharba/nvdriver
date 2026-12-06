@@ -2405,21 +2405,44 @@ fn restore_gm107_pmc_enable(guard: &mut LockedGpuRegisters, pmc: u32) -> bool {
 
 /// Halts GM107 FECS/GPCCS, disables GRFIFO, and holds PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0)
 /// on any failure path after PGRAPH programming/boot begins so neither Falcon stays running.
-/// Returns `true` only when `NV_PMC_ENABLE` write + readback confirm bit 12 is clear (rejecting
-/// `u32::MAX` and `0xbad0_0000..=0xbadf_ffff` PRI sentinels).
+/// Returns `true` only when FECS/GPCCS halt (while PGRAPH is out of reset) and `NV_PMC_ENABLE`
+/// write + readback confirm bit 12 is clear (rejecting `u32::MAX` and `0xbad0_0000..=0xbadf_ffff`).
 #[inline(never)]
 fn halt_gm107_gr_engines(guard: &mut LockedGpuRegisters) -> bool {
-    let _ = guard.write(0x40_9614, 0x70);
-    if let Ok(ctl) = guard.read(0x40_0500) {
-        if ctl != u32::MAX && (ctl & 0xfff0_0000) != 0xbad0_0000 {
-            let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
-        }
-    }
     let Ok(pmc_cur) = guard.read(0x200) else {
         return false;
     };
     if pmc_cur == u32::MAX || (pmc_cur & 0xfff0_0000) == 0xbad0_0000 {
         return false;
+    }
+    if (pmc_cur & (1u32 << 12)) != 0 {
+        if guard.write(0x40_9614, 0x70).is_err() {
+            return false;
+        }
+        if let Ok(ctl) = guard.read(0x40_0500) {
+            if ctl != u32::MAX && (ctl & 0xfff0_0000) != 0xbad0_0000 {
+                let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
+            }
+        }
+        let mut halted = false;
+        for _ in 0..20 {
+            let fecs_ok = matches!(
+                guard.read(0x40_9100),
+                Ok(v) if v != u32::MAX && (v & 0xfff0_0000) != 0xbad0_0000 && (v & 0x10) != 0
+            );
+            let gpccs_ok = matches!(
+                guard.read(0x41_a100),
+                Ok(v) if v != u32::MAX && (v & 0xfff0_0000) != 0xbad0_0000 && (v & 0x10) != 0
+            );
+            if fecs_ok && gpccs_ok {
+                halted = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(5) };
+        }
+        if !halted {
+            return false;
+        }
     }
     if guard.write(0x200, pmc_cur & !(1u32 << 12)).is_err() {
         return false;
@@ -3132,6 +3155,14 @@ impl PascalFlushOwnerStore {
                 gm107_halt_gr: bool,
                 teardown_ready: bool,
             ) -> i32;
+            fn nv_rs_pci_removed_teardown_begin(pci: *mut core::ffi::c_void) -> i32;
+            fn nv_rs_pci_removed_teardown_end_and_drain(
+                pci: *mut core::ffi::c_void,
+                flush_reg: u32,
+                gm107_clear_mask: u32,
+                gm107_halt_gr: bool,
+                teardown_ready: bool,
+            ) -> i32;
         }
         let flags = Self::lock();
         let start = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.begin_reclaim(pci);
@@ -3141,16 +3172,41 @@ impl PascalFlushOwnerStore {
             ReclaimStart::InFlight => return 0,
             ReclaimStart::Page(page) => page,
         };
-        let (gpu_id, teardown_ready, gm107_clear_mask, gm107_halt_gr) =
+        let (mut gpu_id, mut teardown_ready, mut gm107_clear_mask, mut gm107_halt_gr) =
             unsafe { crate::rmapi_node::pascal_flush_teardown_gate(pci) };
-        let drain_rc = unsafe {
-            nv_rs_pci_drain_removed_pascal_flush(
-                page.pci,
-                FLUSH_ADDRESS_REGISTER,
-                gm107_clear_mask,
-                gm107_halt_gr,
-                teardown_ready,
-            )
+        let drain_rc = if !teardown_ready {
+            let begin_rc = unsafe { nv_rs_pci_removed_teardown_begin(page.pci) };
+            if begin_rc == 0 {
+                // `device_lock` is held and `p->access` is NOT held: retry engine teardown
+                // using removed-PCI BAR0 accessors in canonical lock order
+                // (`device_lock -> nv_rs_rmapi_node_lock -> p->access`), then drain flush.
+                let gate = unsafe { crate::rmapi_node::retry_incomplete_teardown_removed(page.pci) };
+                gpu_id = gate.0;
+                teardown_ready = gate.1;
+                gm107_clear_mask = gate.2;
+                gm107_halt_gr = gate.3;
+                unsafe {
+                    nv_rs_pci_removed_teardown_end_and_drain(
+                        page.pci,
+                        FLUSH_ADDRESS_REGISTER,
+                        gm107_clear_mask,
+                        gm107_halt_gr,
+                        teardown_ready,
+                    )
+                }
+            } else {
+                begin_rc
+            }
+        } else {
+            unsafe {
+                nv_rs_pci_drain_removed_pascal_flush(
+                    page.pci,
+                    FLUSH_ADDRESS_REGISTER,
+                    gm107_clear_mask,
+                    gm107_halt_gr,
+                    teardown_ready,
+                )
+            }
         };
         if drain_rc == 0 || drain_rc == 2 {
             if unsafe { page.dma.force_close() }.is_ok() {
@@ -3162,6 +3218,7 @@ impl PascalFlushOwnerStore {
                     unsafe {
                         crate::rmapi_node::clear_gm107_quarantine_confirmed(
                             gpu_id,
+                            pci as usize,
                             gm107_clear_mask,
                             gm107_halt_gr,
                         );

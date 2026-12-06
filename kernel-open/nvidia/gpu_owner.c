@@ -26,8 +26,9 @@
 extern bool nv_rs_rmapi_retry_incomplete_teardown(struct nv_rs_pci *pci);
 extern bool nv_rs_gpu_reclaim_pascal_flush(struct nv_rs_pci *pci, bool teardown_ok, int pci_quiesce);
 extern int nv_rs_gpu_retry_reclaim_pascal_flush(struct nv_rs_pci *pci);
-extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected);
+extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected, unsigned long pci_token);
 extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+extern void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void);
 extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
 extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 #endif
@@ -1094,6 +1095,15 @@ static void unlock_operation(void *opaque)
     struct nv_rs_gpu_owner *owner=opaque;
     mutex_unlock(&owner->operation);
 }
+#ifndef NV_RS_PCI_TEST_EDU
+static void anon_reclaim_worker(struct work_struct *work)
+{
+    (void)work;
+    nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
+    module_put(THIS_MODULE);
+}
+static DECLARE_WORK(anon_reclaim_work, anon_reclaim_worker);
+#endif
 static void destroy_owner(void *opaque)
 {
     struct nv_rs_gpu_owner *owner = opaque;
@@ -1102,7 +1112,20 @@ static void destroy_owner(void *opaque)
     /* Probe failures do not consume the caller's PCI lease. The DMA context
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
-    if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
+    if (atomic_dec_and_test(&pending_owners)) {
+#ifndef NV_RS_PCI_TEST_EDU
+        /* Trigger lock-free deferred reclamation of any anonymous retained UVM
+         * backing when the final GPU owner drops asynchronously (e.g., on late
+         * chardev close after PCI remove). try_module_get pins cleanup_queue
+         * alive until anon_reclaim_worker finishes. */
+        if (try_module_get(THIS_MODULE)) {
+            struct workqueue_struct *wq = READ_ONCE(cleanup_queue);
+            if (!wq || !queue_work(wq, &anon_reclaim_work))
+                module_put(THIS_MODULE);
+        }
+#endif
+        wake_up_all(&owner_wait);
+    }
     kfree(owner);
 }
 static void schedule_retry(void *opaque)
@@ -1124,16 +1147,21 @@ static void retry_worker(struct work_struct *work)
         }
         owner->pascal_flush_pending = false;
         if (owner->pascal_flush_gpu_id != U32_MAX &&
-            nv_rs_rmapi_mark_gpu_quiesced(owner->pascal_flush_gpu_id, reclaim_rc == 2) &&
+            nv_rs_rmapi_mark_gpu_quiesced(owner->pascal_flush_gpu_id, reclaim_rc == 2,
+                                          (unsigned long)owner->pci) &&
             owner->pascal_flush_has_uuid)
             nv_rs_uvm_release_retained_backing_uuid(owner->pascal_flush_uuid);
         /* Hand off the retained driver base reference; may destroy owner. */
         nv_rs_gpu_release_driver(owner->gpu);
+        nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
         return;
     }
 #endif
     /* This call may destroy owner and work; no access after handoff. */
     nv_rs_gpu_retry_cleanup(owner->gpu);
+#ifndef NV_RS_PCI_TEST_EDU
+    nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
+#endif
 }
 int nv_rs_gpu_owner_queue_init(void)
 {

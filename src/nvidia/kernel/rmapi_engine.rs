@@ -39,6 +39,8 @@ use nv_rs_core::uvm::replayable_faults::{
 unsafe extern "C" {
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_read32_removed(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+    fn nv_rs_pci_write32_removed(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_is_disconnected(pci: *mut c_void) -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
@@ -516,6 +518,13 @@ pub struct LiveEngine {
     pub active: bool,
     pub gpu_id: u32,
     pub pci: *mut c_void,
+    /// Opaque owning PCI binding token (`struct nv_rs_pci *` as `usize`) preserved while
+    /// inactive teardown/quarantine state remains pending so detached cleanup matches only
+    /// its own binding.
+    pub owner_pci_token: usize,
+    /// Temporary flag enabled only during serialized post-unbind teardown retry so MMIO
+    /// routes through `nv_rs_pci_{read,write}32_removed` without loosening normal removed checks.
+    removed_teardown_io: bool,
     pub arch_mode: EngineArchMode,
     pub bar1_identity_base: u64,
     pascal_userd_bar1: Option<PascalUserdBar1>,
@@ -627,6 +636,8 @@ impl LiveEngine {
             active: false,
             gpu_id: 0,
             pci: core::ptr::null_mut(),
+            owner_pci_token: 0,
+            removed_teardown_io: false,
             arch_mode: EngineArchMode::VoltaGv100,
             bar1_identity_base: 0,
             pascal_userd_bar1: None,
@@ -986,7 +997,11 @@ impl LiveEngine {
         let mut val = 0u32;
         if !self.pci.is_null() {
             unsafe {
-                let _ = nv_rs_pci_read32(self.pci, offset, &mut val);
+                let _ = if self.removed_teardown_io {
+                    nv_rs_pci_read32_removed(self.pci, offset, &mut val)
+                } else {
+                    nv_rs_pci_read32(self.pci, offset, &mut val)
+                };
             }
         }
         val
@@ -995,7 +1010,11 @@ impl LiveEngine {
     fn wr32(&self, offset: u64, val: u32) {
         if !self.pci.is_null() {
             unsafe {
-                let _ = nv_rs_pci_write32(self.pci, offset, val);
+                let _ = if self.removed_teardown_io {
+                    nv_rs_pci_write32_removed(self.pci, offset, val)
+                } else {
+                    nv_rs_pci_write32(self.pci, offset, val)
+                };
             }
         }
     }
@@ -3281,6 +3300,8 @@ impl LiveEngine {
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.owner_pci_token = pci as usize;
+        self.removed_teardown_io = false;
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -4501,8 +4522,13 @@ impl LiveEngine {
             self.rm_default_pdb = 0;
         }
         self.teardown_incomplete = !quiesced;
-        if self.pascal_userd_bar1.is_none() && !self.teardown_incomplete {
+        if self.pascal_userd_bar1.is_none()
+            && !self.teardown_incomplete
+            && self.gm107_quarantined_gpu.is_none()
+            && !self.quiesce_record_pending
+        {
             self.gpu_id = 0;
+            self.owner_pci_token = 0;
         }
         self.pci = core::ptr::null_mut();
         quiesced
@@ -4766,8 +4792,17 @@ impl LiveEngine {
 
     fn read_pci_checked(&self, reg: u64) -> Option<u32> {
         let mut value = 0;
-        (!self.pci.is_null() && unsafe { nv_rs_pci_read32(self.pci, reg, &mut value) } == 0)
-            .then_some(value)
+        if self.pci.is_null() {
+            return None;
+        }
+        let rc = unsafe {
+            if self.removed_teardown_io {
+                nv_rs_pci_read32_removed(self.pci, reg, &mut value)
+            } else {
+                nv_rs_pci_read32(self.pci, reg, &mut value)
+            }
+        };
+        (rc == 0).then_some(value)
     }
 
     fn read_pascal_register(&self, reg: u32) -> Option<u32> {
@@ -4779,7 +4814,14 @@ impl LiveEngine {
         if self.pci.is_null() {
             return Err(-19);
         }
-        match unsafe { nv_rs_pci_write32(self.pci, reg, value) } {
+        let rc = unsafe {
+            if self.removed_teardown_io {
+                nv_rs_pci_write32_removed(self.pci, reg, value)
+            } else {
+                nv_rs_pci_write32(self.pci, reg, value)
+            }
+        };
+        match rc {
             0 => Ok(()),
             error => Err(error),
         }
@@ -5108,11 +5150,19 @@ impl LiveEngine {
     }
 
     /// Halts FECS/GPCCS and puts PGRAPH into reset (`NV_PMC_ENABLE` bit 12 = 0), returning
-    /// `true` only when the write succeeds and a readback confirms bit 12 is clear (rejecting
-    /// `u32::MAX` and `0xbad0_0000..=0xbadf_ffff` PRI error sentinels).
+    /// `true` only when the halt and reset writes succeed and readbacks confirm FECS/GPCCS
+    /// halted and bit 12 clear (rejecting `u32::MAX` and `0xbad0_0000..=0xbadf_ffff`).
     #[inline(never)]
     fn confirm_pgraph_in_reset(&self) -> bool {
-        confirm_pgraph_in_reset_pci(self.pci)
+        if self.pci.is_null() {
+            return false;
+        }
+        confirm_gm107_reset_with_io(
+            Gm107QuarantineReq::PGRAPH,
+            |reg| self.read_pci_checked(reg),
+            |reg, val| self.write_pascal_register(reg, val).is_ok(),
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        )
     }
 
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
@@ -5134,6 +5184,8 @@ impl LiveEngine {
         }
         self.gpu_id = gpu_id;
         self.pci = pci;
+        self.owner_pci_token = pci as usize;
+        self.removed_teardown_io = false;
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -5152,6 +5204,7 @@ impl LiveEngine {
                     self.pci = core::ptr::null_mut();
                     if self.pascal_userd_bar1.is_none() {
                         self.gpu_id = 0;
+                        self.owner_pci_token = 0;
                     }
                     return Err(error);
                 }
@@ -5209,6 +5262,7 @@ impl LiveEngine {
                 this.pci = core::ptr::null_mut();
                 if this.pascal_userd_bar1.is_none() && this.gm107_quarantined_gpu.is_none() {
                     this.gpu_id = 0;
+                    this.owner_pci_token = 0;
                 }
                 this.active = false;
                 Err(err)
@@ -6717,6 +6771,8 @@ impl Gm107QuarantineReq {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gm107Quarantine {
     gpu_id: u32,
+    /// Opaque owning PCI binding token (`struct nv_rs_pci *` as `usize`), or `0` if untagged.
+    pci_token: usize,
     req: Gm107QuarantineReq,
 }
 
@@ -6735,18 +6791,45 @@ where
     W: FnMut(u64, u32) -> bool,
     D: FnMut(u32),
 {
+    const FECS_CTXSW_RESET_CTL: u64 = 0x40_9614;
+    const FECS_FALCON_CPUCTL: u64 = 0x40_9100;
+    const GPCCS_FALCON_CPUCTL: u64 = 0x41_a100;
+    const FALCON_CPUCTL_HALTED: u32 = 0x10;
+
     let clear_mask = req.pmc_clear_mask();
     if clear_mask == 0 {
         return true;
     }
     let is_valid = |val: u32| val != u32::MAX && (val & 0xfff0_0000) != 0xbad0_0000;
     let mut read_valid = |reg: u64| read_reg(reg).filter(|&val| is_valid(val));
-    if req.need_pgraph_reset {
-        let _ = write_reg(0x40_9614, 0x70);
-    }
     let Some(pmc) = read_valid(0x200) else {
         return false;
     };
+    // When PGRAPH (`NV_PMC_ENABLE` bit 12) is still out of reset, assert FECS/GPCCS
+    // ctxsw halt/reset (`0x40_9614 = 0x70`) and confirm both Falcons report CPUCTL.HALTED
+    // (`0x40_9100` / `0x41_a100` bit 4) before asserting hard PGRAPH reset via `0x200`.
+    // When bit 12 is already 0, PGRAPH (including FECS/GPCCS) is already held in hardware
+    // reset where PGRAPH PRI reads are gated; confirm via the `0x200` write + readback.
+    if req.need_pgraph_reset && (pmc & (1u32 << 12)) != 0 {
+        if !write_reg(FECS_CTXSW_RESET_CTL, 0x70) {
+            return false;
+        }
+        let mut halted = false;
+        for _ in 0..20 {
+            let fecs_halted =
+                read_valid(FECS_FALCON_CPUCTL).is_some_and(|v| (v & FALCON_CPUCTL_HALTED) != 0);
+            let gpccs_halted =
+                read_valid(GPCCS_FALCON_CPUCTL).is_some_and(|v| (v & FALCON_CPUCTL_HALTED) != 0);
+            if fecs_halted && gpccs_halted {
+                halted = true;
+                break;
+            }
+            delay_us(5);
+        }
+        if !halted {
+            return false;
+        }
+    }
     if req.need_pgraph_reset || (pmc & clear_mask) != 0 {
         if !write_reg(0x200, pmc & !clear_mask) {
             return false;
@@ -6760,25 +6843,6 @@ where
         // PFIFO/CE-only quarantine and valid readback already confirms all required bits clear.
         true
     }
-}
-
-/// Standalone PCI helper that halts FECS/GPCCS and puts PGRAPH into reset
-/// (`NV_PMC_ENABLE` bit 12 = 0), returning `true` only when the write succeeds and a
-/// readback confirms bit 12 is clear (rejecting `u32::MAX` and `0xbad0_0000..=0xbadf_ffff`).
-#[inline(never)]
-fn confirm_pgraph_in_reset_pci(pci: *mut c_void) -> bool {
-    if pci.is_null() {
-        return false;
-    }
-    confirm_gm107_reset_with_io(
-        Gm107QuarantineReq::PGRAPH,
-        |reg| {
-            let mut val = 0u32;
-            (unsafe { nv_rs_pci_read32(pci, reg, &mut val) } == 0).then_some(val)
-        },
-        |reg, val| unsafe { nv_rs_pci_write32(pci, reg, val) } == 0,
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    )
 }
 
 /// Multi-GPU dispatcher routing `rmapi::channel::Engine` calls by `gpu_id` to per-GPU
@@ -6802,22 +6866,33 @@ impl LiveEnginePool {
         }
     }
 
-    /// Returns the merged GM107 reset-confirmation requirements currently pending for `gpu_id`.
-    pub fn gm107_quarantine_req(&self, gpu_id: u32) -> Gm107QuarantineReq {
+    /// Returns the merged GM107 reset-confirmation requirements currently pending for `gpu_id`
+    /// (scoped to `pci_token` when non-zero).
+    pub fn gm107_quarantine_req_for_pci(
+        &self,
+        gpu_id: u32,
+        pci_token: usize,
+    ) -> Gm107QuarantineReq {
+        let matches = |entry_token: usize| pci_token == 0 || entry_token == pci_token;
         let mut req = Gm107QuarantineReq::NONE;
         for q in self.gm107_quarantined_gpus.iter().flatten() {
-            if q.gpu_id == gpu_id {
+            if q.gpu_id == gpu_id && matches(q.pci_token) {
                 req.merge(q.req);
             }
         }
         if self
             .engines
             .iter()
-            .any(|e| e.gm107_quarantined_gpu == Some(gpu_id))
+            .any(|e| e.gm107_quarantined_gpu == Some(gpu_id) && matches(e.owner_pci_token))
         {
             req.need_pgraph_reset = true;
         }
         req
+    }
+
+    /// Returns the merged GM107 reset-confirmation requirements currently pending for `gpu_id`.
+    pub fn gm107_quarantine_req(&self, gpu_id: u32) -> Gm107QuarantineReq {
+        self.gm107_quarantine_req_for_pci(gpu_id, 0)
     }
 
     pub fn is_gm107_quarantined(&self, gpu_id: u32) -> bool {
@@ -6834,6 +6909,7 @@ impl LiveEnginePool {
                     && eng.gm107_quarantined_gpu.is_none()
                 {
                     eng.gpu_id = 0;
+                    eng.owner_pci_token = 0;
                 }
             }
         }
@@ -6853,13 +6929,43 @@ impl LiveEnginePool {
     }
 
     /// Returns `true` when `gpu_id` has an unresolved non-GM107 pending teardown (incomplete
-    /// channel/runlist/PGRAPH deactivation or unrestored Pascal USERD BAR1 mapping).
-    pub fn has_non_gm107_pending_teardown(&self, gpu_id: u32) -> bool {
+    /// channel/runlist/PGRAPH deactivation or unrestored Pascal USERD BAR1 mapping), scoped to
+    /// `pci_token` when non-zero.
+    pub fn has_non_gm107_pending_teardown_for_pci(&self, gpu_id: u32, pci_token: usize) -> bool {
         self.engines.iter().any(|e| {
             !e.active
                 && e.gpu_id == gpu_id
+                && (pci_token == 0 || e.owner_pci_token == 0 || e.owner_pci_token == pci_token)
                 && (e.has_pascal_userd_bar1() || e.teardown_incomplete)
         })
+    }
+
+    /// Returns `true` when `gpu_id` has an unresolved non-GM107 pending teardown (incomplete
+    /// channel/runlist/PGRAPH deactivation or unrestored Pascal USERD BAR1 mapping).
+    pub fn has_non_gm107_pending_teardown(&self, gpu_id: u32) -> bool {
+        self.has_non_gm107_pending_teardown_for_pci(gpu_id, 0)
+    }
+
+    /// Returns `true` when `gpu_id` has an active `LiveEngine` owned by `pci_token` (or any
+    /// binding when `pci_token == 0`).
+    pub fn by_gpu_for_pci(&self, gpu_id: u32, pci_token: usize) -> Option<&LiveEngine> {
+        self.engines.iter().find(|e| {
+            e.active
+                && e.gpu_id == gpu_id
+                && (pci_token == 0 || e.owner_pci_token == 0 || e.owner_pci_token == pci_token)
+        })
+    }
+
+    /// Returns `true` when zero active engines, incomplete teardowns, unrestored Pascal USERD
+    /// BAR1 bindings, unrecorded quiescences, or GM107 quarantines remain across all GPUs.
+    pub fn all_engines_quiesced(&self) -> bool {
+        !self.engines.iter().any(|e| {
+            e.active
+                || e.teardown_incomplete
+                || e.quiesce_record_pending
+                || e.has_pascal_userd_bar1()
+                || e.gm107_quarantined_gpu.is_some()
+        }) && !self.gm107_quarantined_gpus.iter().any(Option::is_some)
     }
 
     /// Returns `true` when `gpu_id` has an incomplete channel/runlist/PGRAPH teardown OR a
@@ -6888,23 +6994,58 @@ impl LiveEnginePool {
     /// Marks `gpu_id` confirmed quiesced after PCI removal. When `disconnected` is `false`
     /// (device is still physically present and may be rebound with Bus Master re-enabled), refuses
     /// to clear or mark quiesced if any incomplete teardown or quarantine remains pending.
-    pub fn mark_pci_quiesced(&mut self, gpu_id: u32, disconnected: bool) -> bool {
-        if self.by_gpu(gpu_id).is_some() {
-            return false;
+    /// When `disconnected` is `true`, clears only quarantine and inactive teardown records tagged
+    /// with `pci_token` (or any record when `pci_token == 0`), so a delayed disconnect completion
+    /// from an old binding can never clear a replacement GPU's quarantine.
+    pub fn mark_pci_quiesced(
+        &mut self,
+        gpu_id: u32,
+        disconnected: bool,
+        pci_token: usize,
+    ) -> bool {
+        let token_matches = |entry_token: usize| pci_token == 0 || entry_token == pci_token;
+        if !disconnected {
+            if self.by_gpu(gpu_id).is_some() || self.has_pending_teardown(gpu_id) {
+                return false;
+            }
+            if !self.record_quiesced(gpu_id) {
+                return false;
+            }
+            for eng in self.engines.iter_mut() {
+                if !eng.active
+                    && (eng.gpu_id == gpu_id || eng.gm107_quarantined_gpu == Some(gpu_id))
+                    && token_matches(eng.owner_pci_token)
+                {
+                    eng.pci = core::ptr::null_mut();
+                    eng.pascal_userd_bar1 = None;
+                    eng.gm107_quarantined_gpu = None;
+                    eng.teardown_incomplete = false;
+                    eng.quiesce_record_pending = false;
+                    eng.used_runlists = 0;
+                    eng.tracked_tsgs.clear_and_free();
+                    eng.tracked_channels.clear_and_free();
+                    eng.golden_work_pending = false;
+                    eng.golden_scratch_inst = 0;
+                    eng.rm_default_pdb = 0;
+                    eng.gpu_id = 0;
+                    eng.owner_pci_token = 0;
+                }
+            }
+            return true;
         }
-        if !disconnected && self.has_pending_teardown(gpu_id) {
-            return false;
-        }
-        if !self.record_quiesced(gpu_id) {
+        if !self.quiesced_gpus.as_slice().contains(&gpu_id) && !self.quiesced_gpus.reserve_one() {
             return false;
         }
         for slot in self.gm107_quarantined_gpus.iter_mut() {
-            if slot.is_some_and(|q| q.gpu_id == gpu_id) {
+            if slot.is_some_and(|q| q.gpu_id == gpu_id && token_matches(q.pci_token)) {
                 *slot = None;
             }
         }
         for eng in self.engines.iter_mut() {
-            if !eng.active && (eng.gpu_id == gpu_id || eng.gm107_quarantined_gpu == Some(gpu_id)) {
+            if !eng.active
+                && (eng.gpu_id == gpu_id || eng.gm107_quarantined_gpu == Some(gpu_id))
+                && token_matches(eng.owner_pci_token)
+            {
                 eng.pci = core::ptr::null_mut();
                 eng.pascal_userd_bar1 = None;
                 eng.gm107_quarantined_gpu = None;
@@ -6917,9 +7058,13 @@ impl LiveEnginePool {
                 eng.golden_scratch_inst = 0;
                 eng.rm_default_pdb = 0;
                 eng.gpu_id = 0;
+                eng.owner_pci_token = 0;
             }
         }
-        true
+        if self.by_gpu(gpu_id).is_some() || self.has_pending_teardown(gpu_id) {
+            return false;
+        }
+        self.record_quiesced(gpu_id)
     }
 
     /// Removes a teardown-failed UVM channel from the engine's cached runlist entries.
@@ -7035,19 +7180,24 @@ impl LiveEnginePool {
     }
 
     /// Records a GM107 reset quarantine requirement (`need_pgraph_reset` and/or
-    /// `need_pfifo_ce_mask`) for `gpu_id` in the dedicated 32-device quarantine table so
-    /// quarantine succeeds even when all 8 live engine slots are occupied. Merges via bitwise OR
-    /// if `gpu_id` is already quarantined, and clears any prior quiesced confirmation until
-    /// every required reset readback succeeds via [`Self::clear_gm107_quarantine`].
+    /// `need_pfifo_ce_mask`) for `(gpu_id, pci_token)` in the dedicated 32-device quarantine
+    /// table so quarantine succeeds even when all 8 live engine slots are occupied. Merges via
+    /// bitwise OR only when both `gpu_id` and `pci_token` match, and clears any prior quiesced
+    /// confirmation until every required reset readback succeeds via [`Self::clear_gm107_quarantine`].
     #[inline(never)]
-    pub fn record_gm107_quarantine(&mut self, gpu_id: u32, req: Gm107QuarantineReq) -> bool {
+    pub fn record_gm107_quarantine(
+        &mut self,
+        gpu_id: u32,
+        pci_token: usize,
+        req: Gm107QuarantineReq,
+    ) -> bool {
         if req.is_empty() {
             return true;
         }
         self.quiesced_gpus.retain(|&id| id != gpu_id);
         for slot in self.gm107_quarantined_gpus.iter_mut() {
             if let Some(existing) = slot.as_mut() {
-                if existing.gpu_id == gpu_id {
+                if existing.gpu_id == gpu_id && existing.pci_token == pci_token {
                     existing.req.merge(req);
                     return true;
                 }
@@ -7055,43 +7205,84 @@ impl LiveEnginePool {
         }
         for slot in self.gm107_quarantined_gpus.iter_mut() {
             if slot.is_none() {
-                *slot = Some(Gm107Quarantine { gpu_id, req });
+                *slot = Some(Gm107Quarantine {
+                    gpu_id,
+                    pci_token,
+                    req,
+                });
                 return true;
             }
         }
         false
     }
 
-    /// Retries hardware teardown on any inactive slot for `gpu_id` marked `teardown_incomplete`
-    /// (or retries recording quiescence for `quiesce_record_pending`) using a fresh live `pci`
-    /// lease. Returns `true` only when no incomplete teardown or unrecorded quiescence remains
-    /// for `gpu_id`.
     #[inline(never)]
-    pub fn retry_incomplete_teardown(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
-        if !self.has_incomplete_teardown(gpu_id) {
+    fn retry_incomplete_teardown_with_mode(
+        &mut self,
+        gpu_id: u32,
+        pci: *mut c_void,
+        removed_io: bool,
+    ) -> bool {
+        let pci_token = if removed_io { pci as usize } else { 0 };
+        let matches_slot = |e: &LiveEngine| {
+            !e.active
+                && e.gpu_id == gpu_id
+                && (pci_token == 0 || e.owner_pci_token == 0 || e.owner_pci_token == pci_token)
+        };
+        let has_any_pending = self.engines.iter().any(|e| {
+            matches_slot(e)
+                && (e.teardown_incomplete
+                    || e.has_pascal_userd_bar1()
+                    || (!removed_io && e.quiesce_record_pending))
+        });
+        if !has_any_pending {
             return true;
         }
         let has_hw_incomplete = self
             .engines
             .iter()
-            .any(|e| !e.active && e.gpu_id == gpu_id && e.teardown_incomplete);
+            .any(|e| matches_slot(e) && (e.teardown_incomplete || e.has_pascal_userd_bar1()));
         if has_hw_incomplete && pci.is_null() {
             return false;
         }
-        let _ = self.quiesced_gpus.reserve_one();
+        if !removed_io {
+            let _ = self.quiesced_gpus.reserve_one();
+        }
         let mut all_ok = true;
         let mut last_idx = None;
         let mut pending_record_idx = None;
         for (idx, eng) in self.engines.iter_mut().enumerate() {
-            if !eng.active && eng.gpu_id == gpu_id && eng.teardown_incomplete {
+            if !matches_slot(eng) {
+                continue;
+            }
+            if eng.teardown_incomplete {
                 last_idx = Some(idx);
                 eng.pci = pci;
-                if !eng.deactivate() {
+                eng.removed_teardown_io = removed_io;
+                let ok = eng.deactivate();
+                eng.removed_teardown_io = false;
+                if !ok {
                     all_ok = false;
                 }
-            } else if !eng.active && eng.gpu_id == gpu_id && eng.quiesce_record_pending {
+            } else if eng.has_pascal_userd_bar1() {
+                last_idx = Some(idx);
+                eng.pci = pci;
+                eng.removed_teardown_io = removed_io;
+                let ok = eng.restore_pascal_userd_bar1().is_ok();
+                eng.removed_teardown_io = false;
+                eng.pci = core::ptr::null_mut();
+                if !ok {
+                    all_ok = false;
+                } else if !eng.quiesce_record_pending && eng.gm107_quarantined_gpu.is_none() {
+                    eng.gpu_id = 0;
+                    eng.owner_pci_token = 0;
+                }
+            } else if !removed_io && eng.quiesce_record_pending {
                 pending_record_idx = Some(idx);
             }
+        }
+        if removed_io {
+            return all_ok && !self.has_non_gm107_pending_teardown_for_pci(gpu_id, pci_token);
         }
         if all_ok && !self.has_pending_teardown(gpu_id) {
             if self.record_quiesced(gpu_id) {
@@ -7103,6 +7294,7 @@ impl LiveEnginePool {
                             && eng.gm107_quarantined_gpu.is_none()
                         {
                             eng.gpu_id = 0;
+                            eng.owner_pci_token = 0;
                         }
                     }
                 }
@@ -7115,22 +7307,42 @@ impl LiveEnginePool {
                 return false;
             }
         }
-        all_ok && !self.has_incomplete_teardown(gpu_id)
+        all_ok && !self.has_incomplete_teardown(gpu_id) && !self.has_non_gm107_pending_teardown(gpu_id)
+    }
+
+    /// Retries hardware teardown on any inactive slot for `gpu_id` marked `teardown_incomplete`
+    /// or holding an unrestored Pascal USERD BAR1 binding (or retries recording quiescence for
+    /// `quiesce_record_pending`) using a fresh live `pci` lease.
+    #[inline(never)]
+    pub fn retry_incomplete_teardown(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
+        self.retry_incomplete_teardown_with_mode(gpu_id, pci, false)
+    }
+
+    /// Retries hardware teardown on any inactive slot for `(gpu_id, pci)` during serialized
+    /// post-unbind cleanup (while `nv_rs_pci_removed_teardown_begin` holds `device_lock` and
+    /// enables `nv_rs_pci_{read,write}32_removed`). Defers `record_quiesced` to
+    /// `mark_pci_quiesced` after PCI DMA quiesce and flush-page clear complete.
+    #[inline(never)]
+    pub fn retry_incomplete_teardown_removed(&mut self, gpu_id: u32, pci: *mut c_void) -> bool {
+        self.retry_incomplete_teardown_with_mode(gpu_id, pci, true)
     }
 
     /// Clears only the GM107 quarantine bits already confirmed in reset on hardware by an
-    /// external serialized path (e.g. post-unbind removed-PCI flush drain).
+    /// external serialized path (e.g. post-unbind removed-PCI flush drain). When `pci_token` is
+    /// non-zero, restricts cleanup to records owned by that binding.
     #[inline(never)]
     pub fn clear_gm107_quarantine_confirmed(
         &mut self,
         gpu_id: u32,
+        pci_token: usize,
         confirmed_pmc_mask: u32,
         confirmed_pgraph_halt: bool,
     ) {
+        let token_matches = |entry_token: usize| pci_token == 0 || entry_token == pci_token;
         let pgraph_ok = confirmed_pgraph_halt && (confirmed_pmc_mask & (1u32 << 12)) != 0;
         for slot in self.gm107_quarantined_gpus.iter_mut() {
             if let Some(q) = slot.as_mut() {
-                if q.gpu_id == gpu_id {
+                if q.gpu_id == gpu_id && token_matches(q.pci_token) {
                     if pgraph_ok {
                         q.req.need_pgraph_reset = false;
                     }
@@ -7143,13 +7355,16 @@ impl LiveEnginePool {
         }
         if pgraph_ok {
             for engine in self.engines.iter_mut() {
-                if engine.gm107_quarantined_gpu == Some(gpu_id) {
+                if engine.gm107_quarantined_gpu == Some(gpu_id)
+                    && token_matches(engine.owner_pci_token)
+                {
                     engine.gm107_quarantined_gpu = None;
                     if !engine.has_pascal_userd_bar1()
                         && !engine.teardown_incomplete
                         && !engine.quiesce_record_pending
                     {
                         engine.gpu_id = 0;
+                        engine.owner_pci_token = 0;
                     }
                 }
             }
@@ -7179,7 +7394,12 @@ impl LiveEnginePool {
         if !confirm_gm107_reset_with_io(req, read_reg, write_reg, delay_us) {
             return Err(-5);
         }
-        self.clear_gm107_quarantine_confirmed(gpu_id, req.pmc_clear_mask(), req.need_pgraph_reset);
+        self.clear_gm107_quarantine_confirmed(
+            gpu_id,
+            0,
+            req.pmc_clear_mask(),
+            req.need_pgraph_reset,
+        );
         Ok(())
     }
 
@@ -7244,6 +7464,7 @@ impl LiveEnginePool {
             }
             engine.pascal_userd_bar1 = None;
             engine.gpu_id = 0;
+            engine.owner_pci_token = 0;
         }
         let idx = self
             .engines
@@ -7266,7 +7487,7 @@ impl LiveEnginePool {
             golden,
         );
         if self.engines[idx].gm107_quarantined_gpu == Some(gpu_id)
-            && self.record_gm107_quarantine(gpu_id, Gm107QuarantineReq::PGRAPH)
+            && self.record_gm107_quarantine(gpu_id, pci as usize, Gm107QuarantineReq::PGRAPH)
         {
             self.engines[idx].gm107_quarantined_gpu = None;
             if !self.engines[idx].has_pascal_userd_bar1()
@@ -7274,6 +7495,7 @@ impl LiveEnginePool {
                 && !self.engines[idx].quiesce_record_pending
             {
                 self.engines[idx].gpu_id = 0;
+                self.engines[idx].owner_pci_token = 0;
             }
         }
         if res.is_ok()
@@ -7420,6 +7642,7 @@ impl LiveEnginePool {
                     eng.quiesce_record_pending = false;
                     if !eng.has_pascal_userd_bar1() && eng.gm107_quarantined_gpu.is_none() {
                         eng.gpu_id = 0;
+                        eng.owner_pci_token = 0;
                     }
                     return self.is_gpu_confirmed_quiesced(gpu_id);
                 }
@@ -7434,6 +7657,7 @@ impl LiveEnginePool {
                     eng.quiesce_record_pending = false;
                     if !eng.has_pascal_userd_bar1() && eng.gm107_quarantined_gpu.is_none() {
                         eng.gpu_id = 0;
+                        eng.owner_pci_token = 0;
                     }
                 }
             } else {
@@ -8765,10 +8989,11 @@ mod tests {
             eng.gpu_id = (i as u32) + 1;
         }
         // A 9th registered GM107 must still retain quarantine even with all 8 engine slots full.
-        assert!(pool.record_gm107_quarantine(9, Gm107QuarantineReq::PGRAPH));
+        assert!(pool.record_gm107_quarantine(9, 0x9000, Gm107QuarantineReq::PGRAPH));
         assert!(pool.is_gm107_quarantined(9));
         assert!(pool.has_pending_teardown(9));
         assert!(!pool.is_gpu_confirmed_quiesced(9));
+        assert!(!pool.all_engines_quiesced());
         // Null PCI cannot confirm reset, so quarantine stays armed.
         assert_eq!(pool.clear_gm107_quarantine(9, core::ptr::null_mut()), Err(-5));
         assert!(pool.is_gm107_quarantined(9));
@@ -8790,7 +9015,11 @@ mod tests {
     fn gm107_pfifo_quarantine_requires_pfifo_and_ce_reset_confirmation() {
         let mut pool = LiveEnginePool::new();
         let fifo_ce_mask: u32 = (1 << 8) | (1 << 6) | (1 << 21);
-        assert!(pool.record_gm107_quarantine(17, Gm107QuarantineReq::pfifo_ce(fifo_ce_mask)));
+        assert!(pool.record_gm107_quarantine(
+            17,
+            0x1700,
+            Gm107QuarantineReq::pfifo_ce(fifo_ce_mask),
+        ));
         assert_eq!(
             pool.gm107_quarantine_req(17),
             Gm107QuarantineReq::pfifo_ce(fifo_ce_mask)
@@ -8834,11 +9063,39 @@ mod tests {
         assert_eq!(res, Err(-5));
         assert!(pool.is_gm107_quarantined(17));
 
-        // PRI error sentinel on readback must reject even though PGRAPH bit 12 is 0.
+        // PRI error sentinel on initial read must reject even though PGRAPH bit 12 is 0.
         let res = pool.clear_gm107_quarantine_with_io(
             17,
             |reg| (reg == 0x200).then_some(0xbadf_5040),
             |_, _| true,
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert!(pool.is_gm107_quarantined(17));
+
+        // PRI error sentinel on the post-write readback must keep quarantine armed even though
+        // 0xbad0_0000 has all required PFIFO/CE bits clear.
+        let pmc = core::cell::Cell::new(fifo_ce_mask | (1 << 16));
+        let reads = core::cell::Cell::new(0u32);
+        let res = pool.clear_gm107_quarantine_with_io(
+            17,
+            |reg| {
+                if reg != 0x200 {
+                    return None;
+                }
+                reads.set(reads.get() + 1);
+                Some(if reads.get() == 1 {
+                    pmc.get()
+                } else {
+                    0xbad0_0000
+                })
+            },
+            |reg, val| {
+                if reg == 0x200 {
+                    pmc.set(val);
+                }
+                true
+            },
             |_| {},
         );
         assert_eq!(res, Err(-5));
@@ -8870,19 +9127,95 @@ mod tests {
     fn gm107_gr_and_pfifo_quarantines_merge_and_require_both_confirmations() {
         let mut pool = LiveEnginePool::new();
         let fifo_ce_mask: u32 = (1 << 8) | (1 << 6);
-        assert!(pool.record_gm107_quarantine(21, Gm107QuarantineReq::PGRAPH));
-        assert!(pool.record_gm107_quarantine(21, Gm107QuarantineReq::pfifo_ce(fifo_ce_mask)));
+        assert!(pool.record_gm107_quarantine(21, 0x2100, Gm107QuarantineReq::PGRAPH));
+        assert!(pool.record_gm107_quarantine(
+            21,
+            0x2100,
+            Gm107QuarantineReq::pfifo_ce(fifo_ce_mask),
+        ));
         let req = pool.gm107_quarantine_req(21);
         assert!(req.need_pgraph_reset);
         assert_eq!(req.need_pfifo_ce_mask, fifo_ce_mask);
 
-        // Clearing only PGRAPH (bit 12) while PFIFO/CE stays set must keep quarantine armed.
+        // Failing the 0x40_9614 = 0x70 FECS/GPCCS halt write must keep quarantine armed even if
+        // NV_PMC_ENABLE write + readback would otherwise succeed.
         let pmc = core::cell::Cell::new((1 << 12) | fifo_ce_mask | (1 << 16));
         let res = pool.clear_gm107_quarantine_with_io(
             21,
-            |reg| (reg == 0x200).then_some(pmc.get()),
+            |reg| match reg {
+                0x200 => Some(pmc.get()),
+                0x40_9100 | 0x41_a100 => Some(0x50),
+                _ => None,
+            },
+            |reg, val| {
+                if reg == 0x40_9614 {
+                    return false;
+                }
+                if reg == 0x200 {
+                    pmc.set(val);
+                }
+                true
+            },
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert!(pool.is_gm107_quarantined(21));
+
+        // Succeeding on 0x40_9614 = 0x70 while GPCCS CPUCTL never reports HALTED (bit 4) must
+        // keep quarantine armed and not touch NV_PMC_ENABLE.
+        let pmc = core::cell::Cell::new((1 << 12) | fifo_ce_mask | (1 << 16));
+        let pmc_written = core::cell::Cell::new(false);
+        let res = pool.clear_gm107_quarantine_with_io(
+            21,
+            |reg| match reg {
+                0x200 => Some(pmc.get()),
+                0x40_9100 => Some(0x50),
+                0x41_a100 => Some(0x00),
+                _ => None,
+            },
             |reg, val| {
                 if reg == 0x200 {
+                    pmc_written.set(true);
+                    pmc.set(val);
+                }
+                true
+            },
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert!(!pmc_written.get());
+        assert!(pool.is_gm107_quarantined(21));
+
+        // PRI error sentinel on FECS CPUCTL poll must keep quarantine armed.
+        let res = pool.clear_gm107_quarantine_with_io(
+            21,
+            |reg| match reg {
+                0x200 => Some((1 << 12) | fifo_ce_mask | (1 << 16)),
+                0x40_9100 => Some(0xbadf_5040),
+                0x41_a100 => Some(0x50),
+                _ => None,
+            },
+            |_, _| true,
+            |_| {},
+        );
+        assert_eq!(res, Err(-5));
+        assert!(pool.is_gm107_quarantined(21));
+
+        // Clearing only PGRAPH (bit 12) after confirmed Falcon halt while PFIFO/CE stays set must
+        // keep quarantine armed.
+        let pmc = core::cell::Cell::new((1 << 12) | fifo_ce_mask | (1 << 16));
+        let gr_halted = core::cell::Cell::new(false);
+        let res = pool.clear_gm107_quarantine_with_io(
+            21,
+            |reg| match reg {
+                0x200 => Some(pmc.get()),
+                0x40_9100 | 0x41_a100 => Some(if gr_halted.get() { 0x50 } else { 0 }),
+                _ => None,
+            },
+            |reg, val| {
+                if reg == 0x40_9614 && val == 0x70 {
+                    gr_halted.set(true);
+                } else if reg == 0x200 {
                     pmc.set(val | (1 << 8));
                 }
                 true
@@ -8892,15 +9225,33 @@ mod tests {
         assert_eq!(res, Err(-5));
         assert!(pool.is_gm107_quarantined(21));
 
-        // Confirming FECS/GPCCS halt (0x409614 = 0x70) + PGRAPH bit 12 + PFIFO + CE clears both.
+        // Confirming FECS/GPCCS halt (0x409614 = 0x70 + CPUCTL.HALTED) + PGRAPH bit 12 + PFIFO + CE
+        // clears both requirements.
         let pmc = core::cell::Cell::new((1 << 12) | fifo_ce_mask | (1 << 16));
-        let mut gr_halt_val = 0u32;
+        let gr_halt_val = core::cell::Cell::new(0u32);
+        let polls = core::cell::Cell::new(0u32);
         let res = pool.clear_gm107_quarantine_with_io(
             21,
-            |reg| (reg == 0x200).then_some(pmc.get()),
+            |reg| match reg {
+                0x200 => Some(pmc.get()),
+                0x40_9100 => {
+                    polls.set(polls.get() + 1);
+                    Some(if gr_halt_val.get() == 0x70 && polls.get() >= 2 {
+                        0x50
+                    } else {
+                        0
+                    })
+                }
+                0x41_a100 => Some(if gr_halt_val.get() == 0x70 && polls.get() >= 2 {
+                    0x10
+                } else {
+                    0
+                }),
+                _ => None,
+            },
             |reg, val| {
                 if reg == 0x40_9614 {
-                    gr_halt_val = val;
+                    gr_halt_val.set(val);
                 } else if reg == 0x200 {
                     pmc.set(val);
                 }
@@ -8909,9 +9260,36 @@ mod tests {
             |_| {},
         );
         assert_eq!(res, Ok(()));
-        assert_eq!(gr_halt_val, 0x70);
+        assert_eq!(gr_halt_val.get(), 0x70);
         assert_eq!(pmc.get() & ((1 << 12) | fifo_ce_mask), 0);
         assert!(!pool.is_gm107_quarantined(21));
+    }
+
+    #[test]
+    fn delayed_disconnect_completion_does_not_clear_replacement_gpu_quarantine() {
+        let mut pool = LiveEnginePool::new();
+        let old_pci: usize = 0xaaaa_0001;
+        let new_pci: usize = 0xbbbb_0002;
+        assert!(pool.record_gm107_quarantine(17, old_pci, Gm107QuarantineReq::PGRAPH));
+        // Replacement GPU binds at the same PCI address (same numeric gpu_id=17), fails its boot,
+        // and records quarantine under `new_pci` before the old binding's disconnect worker runs.
+        assert!(pool.record_gm107_quarantine(17, new_pci, Gm107QuarantineReq::PGRAPH));
+
+        // Delayed disconnect completion for `(gpu_id=17, old_pci)` clears only `old_pci`'s entry
+        // and MUST leave `new_pci`'s quarantine armed and unquiesced.
+        assert!(!pool.mark_pci_quiesced(17, true, old_pci));
+        assert!(pool.is_gm107_quarantined(17));
+        assert!(pool.gm107_quarantine_req_for_pci(17, old_pci).is_empty());
+        assert!(pool.gm107_quarantine_req_for_pci(17, new_pci).need_pgraph_reset);
+        assert!(!pool.is_gpu_confirmed_quiesced(17));
+        assert!(!pool.all_engines_quiesced());
+
+        // Disconnect completion for `(gpu_id=17, new_pci)` clears `new_pci`'s entry and confirms
+        // quiescence cleanly.
+        assert!(pool.mark_pci_quiesced(17, true, new_pci));
+        assert!(!pool.is_gm107_quarantined(17));
+        assert!(pool.is_gpu_confirmed_quiesced(17));
+        assert!(pool.all_engines_quiesced());
     }
 
     #[test]

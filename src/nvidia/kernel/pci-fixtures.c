@@ -1,4 +1,5 @@
 #define NV_RS_PCI_HOST_FIXTURE
+#define NV_RS_PCI_MOCK_MMIO_DWORDS (0x420000u / 4u)
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 static struct pci_driver own={"nvidia_rs"},other={"nvidia"};
@@ -171,5 +172,65 @@ int main(void){
  p.disconnected=false;p.driver=&own;
  CHECK(!nv_rs_pci_open(&p,&second_lease));
  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
+
+ /* Post-unbind engine teardown retry on a removed PCI lease:
+  * - Initially retains flush page with teardown_ready=false;
+  * - Removed BAR0 accessors work ONLY inside begin/end_and_drain while ordinary
+  *   nv_rs_pci_read32/write32 continue returning -ENODEV;
+  * - GM107 halt-GR path refuses to clear the flush page until FECS/GPCCS CPUCTL
+  *   both report HALTED (bit 4) and NV_PMC_ENABLE clears;
+  * - Once teardown succeeds and halt/reset/flush clear confirm, BAR0 and module
+  *   pin release cleanly and rebind succeeds. */
+ p=initial();p.pcie=true;p.master=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ {
+  const u32 gm107_mask=(1u<<12)|(1u<<8);
+  u32 rv=0;
+  mmio[0x200u/4u]=gm107_mask|(1u<<16);
+  mmio[0x88004u/4u]=0u;
+  mmio[0x100c10u/4u]=0x1234u;
+  mmio[0x409614u/4u]=0x770u;
+  mmio[0x409100u/4u]=0u;
+  mmio[0x41a100u/4u]=0u;
+  nv_rs_pci_retain_pascal_flush(lease,0x100c10u,gm107_mask,true,false);
+  CHECK(fixture_pci_module_refs==1);
+  nv_rs_pci_mark_removed(lease);
+  CHECK(nv_rs_pci_read32(lease,0x200u,&rv)==-ENODEV);
+  CHECK(nv_rs_pci_read32_removed(lease,0x200u,&rv)==-ENODEV);
+  CHECK(nv_rs_pci_write32_removed(lease,0x4u,0x55u)==-ENODEV);
+  /* Locked or still bound refuses teardown begin. */
+  p.dev.locked=true;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EBUSY);
+  p.dev.locked=false;
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==-EBUSY);
+  p.driver=NULL;
+  /* Retry 1: engine teardown still fails -> stays retained, unlocks cleanly. */
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==0 && p.dev.locked);
+  CHECK(nv_rs_pci_read32(lease,0x200u,&rv)==-ENODEV);
+  CHECK(nv_rs_pci_read32_removed(lease,0x200u,&rv)==0 && rv==(gm107_mask|(1u<<16)));
+  CHECK(nv_rs_pci_write32_removed(lease,0x4u,0xdeadbeefu)==0 && mmio[1]==0xdeadbeefu);
+  CHECK(nv_rs_pci_removed_teardown_end_and_drain(lease,0x100c10u,gm107_mask,true,false)==-EBUSY);
+  CHECK(!p.dev.locked && nv_rs_pci_read32_removed(lease,0x200u,&rv)==-ENODEV);
+  CHECK(mmio[0x100c10u/4u]==0x1234u && p.master);
+  /* Rebind attempt while teardown is still unready fails -EBUSY. */
+  p.driver=&own;
+  CHECK(nv_rs_pci_open(&p,&second_lease)==-EBUSY && !second_lease);
+  p.driver=NULL;
+  /* Retry 2: engine teardown succeeds (teardown_ready=true), but FECS/GPCCS do not
+   * report HALTED -> must fail -EIO and leave flush register untouched. */
+  CHECK(nv_rs_pci_removed_teardown_begin(lease)==0);
+  CHECK(nv_rs_pci_removed_teardown_end_and_drain(lease,0x100c10u,gm107_mask,true,true)==-EIO);
+  CHECK(!p.dev.locked && mmio[0x409614u/4u]==0x70u && mmio[0x100c10u/4u]==0x1234u);
+  /* Retry 3: FECS and GPCCS report HALTED -> drain confirms halt + PMC reset +
+   * DMA quiesce + flush clear, and releases cleanly. */
+  mmio[0x409100u/4u]=0x50u;
+  mmio[0x41a100u/4u]=0x50u;
+  CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,gm107_mask,true,true)==0);
+  CHECK((mmio[0x200u/4u]&gm107_mask)==0u && mmio[0x100c10u/4u]==0u && !p.master);
+  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+  p.driver=&own;
+  CHECK(!nv_rs_pci_open(&p,&second_lease));
+  nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

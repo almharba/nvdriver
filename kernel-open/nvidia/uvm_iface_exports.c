@@ -267,25 +267,19 @@ void nv_rs_uvm_retain_free(void *handle)
 }
 EXPORT_SYMBOL(nv_rs_uvm_retain_free);
 
-static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
+extern unsigned int nv_rs_gpu_owner_pending(void);
+extern bool nv_rs_rmapi_all_gpus_quiesced(void);
+
+static bool nv_rs_uvm_all_gpus_quiesced_locked(void)
 {
-	LIST_HEAD(to_free);
+	return nv_rs_gpu_owner_pending() == 0 && nv_rs_rmapi_all_gpus_quiesced();
+}
+
+static void nv_rs_uvm_free_retained_list(struct list_head *to_free)
+{
 	struct nv_rs_retained_uvm_backing *entry, *tmp;
 
-	if (!uuid)
-		return;
-	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
-	 * stale teardown-failed channel purge, and list detach so no newly activated
-	 * runtime's record can be detached by an earlier quiescence notification. */
-	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
-		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
-			if (entry->has_uuid && memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0)
-				list_move_tail(&entry->node, &to_free);
-		}
-	}
-	mutex_unlock(&nv_rs_retained_uvm_lock);
-	list_for_each_entry_safe(entry, tmp, &to_free, node) {
+	list_for_each_entry_safe(entry, tmp, to_free, node) {
 		list_del(&entry->node);
 		if (entry->cpu_ptr) {
 			if (entry->pages_exact)
@@ -296,6 +290,50 @@ static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
 		kfree(entry);
 		module_put(THIS_MODULE);
 	}
+}
+
+void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void);
+void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void)
+{
+	LIST_HEAD(to_free);
+	struct nv_rs_retained_uvm_backing *entry, *tmp;
+
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	if (nv_rs_uvm_all_gpus_quiesced_locked()) {
+		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+			if (!entry->has_uuid)
+				list_move_tail(&entry->node, &to_free);
+		}
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	nv_rs_uvm_free_retained_list(&to_free);
+}
+
+static void nv_rs_uvm_release_retained_list_uuid(const u8 *uuid)
+{
+	LIST_HEAD(to_free);
+	struct nv_rs_retained_uvm_backing *entry, *tmp;
+	bool release_uuid;
+	bool release_anon;
+
+	if (!uuid)
+		return;
+	/* Hold nv_rs_retained_uvm_lock continuously across the atomic quiescence check,
+	 * stale teardown-failed channel purge, and list detach so no newly activated
+	 * runtime's record can be detached by an earlier quiescence notification. */
+	mutex_lock(&nv_rs_retained_uvm_lock);
+	release_uuid = nv_rs_uvm_bridge_purge_quiesced_channels(uuid);
+	release_anon = nv_rs_uvm_all_gpus_quiesced_locked();
+	if (release_uuid || release_anon) {
+		list_for_each_entry_safe(entry, tmp, &nv_rs_retained_uvm_list, node) {
+			if ((release_uuid && entry->has_uuid &&
+			     memcmp(entry->uuid, uuid, sizeof(entry->uuid)) == 0) ||
+			    (release_anon && !entry->has_uuid))
+				list_move_tail(&entry->node, &to_free);
+		}
+	}
+	mutex_unlock(&nv_rs_retained_uvm_lock);
+	nv_rs_uvm_free_retained_list(&to_free);
 }
 
 void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
@@ -323,7 +361,8 @@ void nv_rs_uvm_retain_commit(void *handle, const u8 *uuid, void *cpu_ptr, size_t
 		return;
 	}
 	mutex_lock(&nv_rs_retained_uvm_lock);
-	if (uuid && nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) {
+	if ((uuid && nv_rs_uvm_bridge_purge_quiesced_channels(uuid)) ||
+	    (!uuid && nv_rs_uvm_all_gpus_quiesced_locked())) {
 		quiesced = true;
 	} else if (entry) {
 		if (uuid) {

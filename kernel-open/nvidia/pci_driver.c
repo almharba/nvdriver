@@ -33,9 +33,10 @@ extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 extern bool nv_rs_uvm_bridge_gpu_uuid_by_id(u32 gpu_id, u8 *uuid_out);
-extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected);
+extern bool nv_rs_rmapi_mark_gpu_quiesced(u32 gpu_id, bool disconnected, unsigned long pci_token);
 extern void nv_rs_uvm_notify_gpu_remove_uuid(const u8 *uuid);
 extern void nv_rs_uvm_release_retained_backing_uuid(const u8 *uuid);
+extern void nv_rs_uvm_release_anonymous_retained_if_all_quiesced(void);
 #endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
@@ -258,6 +259,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
 #ifndef NV_RS_PCI_TEST_EDU
     struct nv_rs_pci *pci = NULL;
+    unsigned long pci_token = 0;
     u32 gpu_id = U32_MAX;
     u8 gpu_uuid[16];
     bool has_uuid = false;
@@ -267,6 +269,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
 #ifndef NV_RS_PCI_TEST_EDU
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (pci) {
+        pci_token = (unsigned long)pci;
         gpu_id = nv_rs_pci_gpu_id(pci);
         if (gpu_id != U32_MAX)
             has_uuid = nv_rs_uvm_bridge_gpu_uuid_by_id(gpu_id, gpu_uuid);
@@ -313,9 +316,12 @@ static void nv_rs_remove(struct pci_dev *pdev)
     if (has_uuid)
         nv_rs_uvm_notify_gpu_remove_uuid(gpu_uuid);
     pci_quiesce = nv_rs_gpu_owner_remove_quiesce(owner, true, &gpu_id, gpu_uuid, &has_uuid);
-    if (pci_quiesce > 0 && has_uuid && gpu_id != U32_MAX &&
-        nv_rs_rmapi_mark_gpu_quiesced(gpu_id, pci_quiesce == 2))
-        nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
+    if (pci_quiesce > 0 && gpu_id != U32_MAX &&
+        nv_rs_rmapi_mark_gpu_quiesced(gpu_id, pci_quiesce == 2, pci_token)) {
+        if (has_uuid)
+            nv_rs_uvm_release_retained_backing_uuid(gpu_uuid);
+    }
+    nv_rs_uvm_release_anonymous_retained_if_all_quiesced();
 #else
     nv_rs_gpu_owner_remove(owner);
 #endif

@@ -1447,13 +1447,27 @@ NV_STATUS nvUvmInterfaceMemoryAllocFB(uvmGpuAddressSpaceHandle vaSpace,
 {
 	NV_STATUS st;
 	void *cpu_ptr;
+	NvProcessorUuid gpu_uuid;
+	bool has_uuid = false;
+	int gpu_idx = -1;
+	u64 gpu_gen = 0;
 
+	memset(&gpu_uuid, 0, sizeof(gpu_uuid));
 	st = nv_rs_uvm_iface_memory_alloc_fb(h2u(vaSpace), length, gpuPointer, allocInfo);
 	if (st == NV_OK && gpuPointer && length > 0) {
+		has_uuid = nv_rs_uvm_bridge_vas_gpu_uuid(h2u(vaSpace), gpu_uuid.uuid);
+		if (has_uuid) {
+			mutex_lock(&g_bridge_lock);
+			gpu_idx = bridge_gpu_find_locked(&gpu_uuid);
+			if (gpu_idx >= 0)
+				gpu_gen = g_bridge_gpus[gpu_idx].gen;
+			mutex_unlock(&g_bridge_lock);
+		}
 		cpu_ptr = kvzalloc((size_t)length, GFP_KERNEL);
 		if (!cpu_ptr ||
 		    bridge_mem_insert(h2u(vaSpace), *gpuPointer, cpu_ptr, (size_t)length, false,
-				      -1, 0, NULL, NULL, NULL) != 0) {
+				      gpu_idx, gpu_gen, has_uuid ? &gpu_uuid : NULL,
+				      NULL, NULL) != 0) {
 			kvfree(cpu_ptr);
 			(void)nv_rs_uvm_iface_memory_free(h2u(vaSpace), *gpuPointer);
 			return 0x51U; /* NV_ERR_NO_MEMORY */
@@ -1688,6 +1702,15 @@ void nvUvmInterfaceMemoryFree(uvmGpuAddressSpaceHandle vaSpace, UvmGpuPointer gp
 	if (!cpu_ptr) {
 		bridge_quarantine_release_reserved(q_res);
 		nv_rs_uvm_retain_free(retain_rec);
+		return;
+	}
+	/* Pure CPU shadow buffers from nvUvmInterfaceMemoryAllocFB carry no pre-reserved
+	 * DMA quarantine/retention handles and are never GPU-mapped (matches bridge exit). */
+	if (!retain_rec && !q_res) {
+		if (pages_exact)
+			free_pages_exact(cpu_ptr, alloc_sz);
+		else
+			kvfree(cpu_ptr);
 		return;
 	}
 	if (!has_uuid) {

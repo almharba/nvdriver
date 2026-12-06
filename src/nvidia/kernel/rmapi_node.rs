@@ -2072,29 +2072,67 @@ pub(crate) unsafe fn gpu_facts_uuid(_gpu_id: u32) -> Option<[u8; 16]> {
 
 /// Records confirmed quiescence for `gpu_id` after PCI removal confirms permanent PCI disconnect
 /// (`disconnected == true`) or verified PCI DMA drain while present (`disconnected == false`).
+/// On disconnect, `pci_token` scopes quarantine/teardown cleanup to the detached PCI binding.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(gpu_id: u32, disconnected: bool) -> bool {
+pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
+    gpu_id: u32,
+    disconnected: bool,
+    pci_token: usize,
+) -> bool {
     unsafe {
         unsafe extern "C" {
             fn nv_rs_rmapi_node_lock();
             fn nv_rs_rmapi_node_unlock();
         }
         nv_rs_rmapi_node_lock();
-        let marked = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).mark_pci_quiesced(gpu_id, disconnected);
+        let marked = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .mark_pci_quiesced(gpu_id, disconnected, pci_token);
         if marked {
             purge_quiesced_retired_rm_channels_locked(gpu_id);
         }
         nv_rs_rmapi_node_unlock();
+        if marked {
+            // Reclaim retired UVM GPFIFO pools, teardown-failed channels, and hw allocs by
+            // exact `gpu_id` even if the same UUID has already rebound to a newer `gpu_id`.
+            // Runs after releasing `nv_rs_rmapi_node_lock` so lock order stays canonical
+            // (`nv_rs_rm_api_lock -> nv_rs_rmapi_node_lock`).
+            let _ = crate::uvm_interface_ffi::purge_quiesced_gpu_by_id(gpu_id);
+        }
         marked
     }
 }
 
 #[cfg(nv_rs_edu_guest)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(_gpu_id: u32, _disconnected: bool) -> bool {
+pub unsafe extern "C" fn nv_rs_rmapi_mark_gpu_quiesced(
+    _gpu_id: u32,
+    _disconnected: bool,
+    _pci_token: usize,
+) -> bool {
     false
+}
+
+/// Returns `true` when zero GPUs remain listed on the RM API node and `LIVE_ENGINES` has
+/// zero active engines, incomplete teardowns, unrestored Pascal BAR1 mappings, or GM107
+/// quarantines across all GPUs.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_all_gpus_quiesced() -> bool {
+    unsafe {
+        with_rmapi_node_lock(|| {
+            let no_listed_gpus = RMAPI_NODE_PTR.is_null() || (&*RMAPI_NODE_PTR).gpus.len() == 0;
+            no_listed_gpus && (&*ptr::addr_of!(LIVE_ENGINES)).all_engines_quiesced()
+        })
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_all_gpus_quiesced() -> bool {
+    true
 }
 
 /// Returns `true` when `pci`'s GPU has an unresolved incomplete channel/runlist/PGRAPH teardown
@@ -3249,7 +3287,8 @@ pub(crate) unsafe fn record_gm107_quarantine(
             return;
         }
         with_rmapi_node_lock(|| {
-            let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).record_gm107_quarantine(gpu_id, req);
+            let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .record_gm107_quarantine(gpu_id, pci as usize, req);
         });
     }
 }
@@ -3289,21 +3328,52 @@ pub(crate) unsafe fn pascal_flush_teardown_gate(
         if gpu_id == u32::MAX {
             return (u32::MAX, false, 0, false);
         }
+        let pci_token = pci as usize;
         with_rmapi_node_lock(|| {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
-            let teardown_ready =
-                engines.by_gpu(gpu_id).is_none() && !engines.has_non_gm107_pending_teardown(gpu_id);
-            let req = engines.gm107_quarantine_req(gpu_id);
+            let teardown_ready = engines.by_gpu_for_pci(gpu_id, pci_token).is_none()
+                && !engines.has_non_gm107_pending_teardown_for_pci(gpu_id, pci_token);
+            let req = engines.gm107_quarantine_req_for_pci(gpu_id, pci_token);
+            (gpu_id, teardown_ready, req.pmc_clear_mask(), req.need_pgraph_reset)
+        })
+    }
+}
+
+/// Retries incomplete engine teardown / unrestored Pascal USERD BAR1 cleanup for a detached
+/// removed `pci` binding while `nv_rs_pci_removed_teardown_begin` holds `device_lock` (and
+/// NOT `p->access`, keeping lock order `device_lock -> nv_rs_rmapi_node_lock -> p->access`),
+/// returning the refreshed `(gpu_id, teardown_ready, gm107_pmc_clear_mask, gm107_halt_gr)`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn retry_incomplete_teardown_removed(
+    pci: *mut core::ffi::c_void,
+) -> (u32, bool, u32, bool) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return (u32::MAX, false, 0, false);
+        }
+        let pci_token = pci as usize;
+        with_rmapi_node_lock(|| {
+            let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let _ = engines.retry_incomplete_teardown_removed(gpu_id, pci);
+            let teardown_ready = engines.by_gpu_for_pci(gpu_id, pci_token).is_none()
+                && !engines.has_non_gm107_pending_teardown_for_pci(gpu_id, pci_token);
+            let req = engines.gm107_quarantine_req_for_pci(gpu_id, pci_token);
             (gpu_id, teardown_ready, req.pmc_clear_mask(), req.need_pgraph_reset)
         })
     }
 }
 
 /// Clears GM107 quarantine bits whose `NV_PMC_ENABLE` reset readback was already confirmed
-/// under serialized removed-PCI cleanup.
+/// under serialized removed-PCI cleanup, scoped to `pci_token`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn clear_gm107_quarantine_confirmed(
     gpu_id: u32,
+    pci_token: usize,
     confirmed_pmc_mask: u32,
     confirmed_pgraph_halt: bool,
 ) {
@@ -3314,6 +3384,7 @@ pub(crate) unsafe fn clear_gm107_quarantine_confirmed(
         with_rmapi_node_lock(|| {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_gm107_quarantine_confirmed(
                 gpu_id,
+                pci_token,
                 confirmed_pmc_mask,
                 confirmed_pgraph_halt,
             );

@@ -663,7 +663,9 @@ pub const MAX_PENDING_ENGINE_VAS_DESTROYS: usize = MAX_UVM_ADDRESS_SPACES * 2;
 #[derive(Clone, Copy)]
 struct GpfifoVaPool {
     in_use: bool,
+    has_uuid: bool,
     gpu_id: u32,
+    uuid: [u8; 16],
     next_offset: u32,
     active_count: usize,
     unconfirmed_count: usize,
@@ -677,7 +679,9 @@ struct GpfifoVaPool {
 impl GpfifoVaPool {
     const EMPTY: Self = Self {
         in_use: false,
+        has_uuid: false,
         gpu_id: 0,
+        uuid: [0; 16],
         next_offset: 0,
         active_count: 0,
         unconfirmed_count: 0,
@@ -696,7 +700,9 @@ impl GpfifoVaPool {
     fn release_if_empty(&mut self) {
         if self.is_empty() {
             self.in_use = false;
+            self.has_uuid = false;
             self.gpu_id = 0;
+            self.uuid = [0; 16];
         }
     }
 
@@ -1138,9 +1144,14 @@ impl UvmInterfaceRegistry {
         Ok(idx)
     }
 
-    /// Marks `uuid` as undergoing PCI removal: blocks new UVM GPU registration/device creation
-    /// and clears its BAR0/fault-ring pointers so no outgoing BAR0 mapping can be published into
-    /// unmap, while preserving `gpu_id` and `live_probe` so quiescence purge still resolves it.
+    /// Marks `uuid` as undergoing PCI removal: blocks UVM client `register_gpu` / `device_create`
+    /// for the outgoing binding and clears its BAR0/fault-ring pointers so no outgoing BAR0
+    /// mapping can be published into unmap, while preserving `gpu_id` and `live_probe` so
+    /// quiescence purge still resolves it. A subsequent kernel PCI rebind via `add_probed_gpu` /
+    /// `register_live_gv100_gpu` / `register_live_legacy_gpu` is explicitly permitted: it reuses
+    /// the UUID slot, clears `removing`, and advances `bind_epoch` (any prior `gpu_id`'s
+    /// `GpfifoVaPool` retains its owning `uuid` + `gpu_id` and is reclaimed once that retired
+    /// `gpu_id` confirms quiescence).
     pub fn mark_gpu_removing(&mut self, uuid: &[u8; 16]) {
         if let Some(idx) = self.find_gpu_index(uuid) {
             if let Some(slot) = self.gpu_at_mut(idx) {
@@ -3084,6 +3095,7 @@ impl UvmInterfaceRegistry {
     }
 
     fn gpfifo_pool_or_alloc(&mut self, gpu_id: u32) -> Option<&mut GpfifoVaPool> {
+        let uuid = self.gpu_uuid_by_id(gpu_id);
         let idx = self
             .gpfifo_pools
             .iter()
@@ -3098,8 +3110,54 @@ impl UvmInterfaceRegistry {
             pool.active_count = 0;
             pool.unconfirmed_count = 0;
             pool.free_count = 0;
+            if let Some(u) = uuid {
+                pool.uuid = u;
+                pool.has_uuid = true;
+            } else {
+                pool.uuid = [0; 16];
+                pool.has_uuid = false;
+            }
+        } else if !pool.has_uuid {
+            if let Some(u) = uuid {
+                pool.uuid = u;
+                pool.has_uuid = true;
+            }
         }
         Some(pool)
+    }
+
+    /// Collects every `gpu_id` currently holding an in-use `GpfifoVaPool` tagged with `uuid`
+    /// (including retired `gpu_id`s whose UUID slot was later rebound to a newer `gpu_id`).
+    pub fn gpfifo_pool_gpu_ids_for_uuid(
+        &self,
+        uuid: &[u8; 16],
+        out: &mut [u32; MAX_UVM_GPUS],
+    ) -> usize {
+        let mut n = 0usize;
+        for pool in self.gpfifo_pools.iter() {
+            if pool.in_use && pool.has_uuid && &pool.uuid == uuid {
+                out[n] = pool.gpu_id;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Purges unconfirmed GPFIFO VA reservations (and releases emptied pool slots) for every
+    /// `GpfifoVaPool` tagged with `uuid` whose owning `gpu_id` satisfies `is_quiesced(gpu_id)`.
+    #[inline(never)]
+    pub fn purge_retired_gpfifo_pools_for_uuid<F: FnMut(u32) -> bool>(
+        &mut self,
+        uuid: &[u8; 16],
+        mut is_quiesced: F,
+    ) -> usize {
+        let mut total = 0usize;
+        for pool in self.gpfifo_pools.iter_mut() {
+            if pool.in_use && pool.has_uuid && &pool.uuid == uuid && is_quiesced(pool.gpu_id) {
+                total += pool.purge_unconfirmed();
+            }
+        }
+        total
     }
 
     fn gpfifo_range_to_offset(va: u64, bytes: u64) -> Option<(u32, u32)> {
@@ -6296,5 +6354,79 @@ mod tests {
         assert_eq!(reg.gpu_id_by_uuid(&live_uuid), Some(0));
         assert_eq!(reg.gpu_id_by_uuid(&synth_uuid), None);
         assert_eq!(reg.gpu_uuid_by_id(0), Some(live_uuid));
+    }
+
+    #[test]
+    fn same_uuid_rebind_reclaims_retired_gpu_id_gpfifo_pool() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x66u8; 16];
+        let gm107 = crate::gpu::legacy_hal::chip::profile_for_chip(
+            crate::gpu::legacy_hal::chip::ChipId::Gm107,
+        );
+        reg.register_live_legacy_gpu(
+            10,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x1000,
+            0xaa00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Reserve and retain an unconfirmed GPFIFO VA on the outgoing gpu_id=10.
+        let va10 = reg.alloc_internal_gpu_va(10, 0x1000, 0x1000).unwrap();
+        assert!(reg.retain_unconfirmed_gpfifo_va(10, va10, 0x1000));
+        assert_eq!(reg.gpfifo_pool(10).unwrap().unconfirmed_count, 1);
+
+        // Fill all remaining MAX_UVM_GPUS - 1 GPFIFO pool slots with other GPUs' live work.
+        for offset in 1..MAX_UVM_GPUS {
+            let other_id = 100 + offset as u32;
+            let va = reg.alloc_internal_gpu_va(other_id, 0x1000, 0x1000).unwrap();
+            assert!(reg.retain_unconfirmed_gpfifo_va(other_id, va, 0x1000));
+        }
+
+        // GPU enters removal, then rebinds under the same UUID with a new gpu_id=20 before
+        // the old binding (gpu_id=10) finishes quiescing.
+        reg.mark_gpu_removing(&uuid);
+        reg.register_live_legacy_gpu(
+            20,
+            gm107,
+            uuid,
+            2 * 1024 * 1024 * 1024,
+            false,
+            0x2000,
+            0xbb00_0000,
+            0,
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reg.gpu_id_by_uuid(&uuid), Some(20));
+
+        // While old gpu_id=10 is still unquiesced, its pool stays protected and the full table
+        // cannot hand out a slot to gpu_id=20 yet.
+        assert_eq!(reg.alloc_internal_gpu_va(20, 0x1000, 0x1000), None);
+        let mut pool_ids = [0u32; MAX_UVM_GPUS];
+        let n_ids = reg.gpfifo_pool_gpu_ids_for_uuid(&uuid, &mut pool_ids);
+        assert_eq!(&pool_ids[..n_ids], &[10]);
+
+        // Once old gpu_id=10 confirms quiescence (while rebound gpu_id=20 is NOT quiesced),
+        // purging retired pools for `uuid` reclaims gpu_id=10's pool slot without touching
+        // unrelated GPUs, allowing gpu_id=20 to allocate cleanly.
+        assert_eq!(
+            reg.purge_retired_gpfifo_pools_for_uuid(&uuid, |gid| gid == 10),
+            1
+        );
+        assert!(reg.gpfifo_pool(10).is_none());
+        let va20 = reg.alloc_internal_gpu_va(20, 0x1000, 0x1000).unwrap();
+        assert_eq!(va20, GPFIFO_VA_BASE);
+        assert!(reg.free_internal_gpu_va(20, va20, 0x1000));
+        assert!(reg.gpfifo_pool(20).is_none());
     }
 }
