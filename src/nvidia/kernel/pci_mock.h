@@ -44,7 +44,9 @@ typedef uint64_t resource_size_t;
 static unsigned int fixture_pci_module_refs;
 #define THIS_MODULE NULL
 #define __module_get(m) ((void)(m), ++fixture_pci_module_refs)
+#define try_module_get(m) ((void)(m), ++fixture_pci_module_refs, true)
 #define module_put(m) do { (void)(m); assert(fixture_pci_module_refs); --fixture_pci_module_refs; } while (0)
+#define udelay(us) ((void)(us))
 struct mutex {int placeholder;};
 #define DEFINE_MUTEX(name) struct mutex name = {0}
 static void mutex_init(struct mutex*m){(void)m;}

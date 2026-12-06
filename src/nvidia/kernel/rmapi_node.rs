@@ -3229,10 +3229,17 @@ pub(crate) unsafe fn is_gm107_quarantined(pci: *mut core::ffi::c_void) -> bool {
     }
 }
 
-/// Records a GM107 PGRAPH-reset quarantine on `pci`'s GPU when a pre-activation boot/halt or
-/// PFIFO/CE rollback cannot confirm reset via readback. Caller holds `nv_rs_rm_api_lock`.
+/// Records a GM107 reset quarantine requirement (`need_pgraph_reset` and/or
+/// `need_pfifo_ce_mask`) on `pci`'s GPU when a pre-activation boot/halt or PFIFO/CE
+/// rollback cannot confirm reset via readback. Caller holds `nv_rs_rm_api_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn record_gm107_quarantine(pci: *mut core::ffi::c_void) {
+pub(crate) unsafe fn record_gm107_quarantine(
+    pci: *mut core::ffi::c_void,
+    req: crate::rmapi_engine::Gm107QuarantineReq,
+) {
+    if req.is_empty() {
+        return;
+    }
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
@@ -3242,14 +3249,15 @@ pub(crate) unsafe fn record_gm107_quarantine(pci: *mut core::ffi::c_void) {
             return;
         }
         with_rmapi_node_lock(|| {
-            let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).record_gm107_quarantine(gpu_id);
+            let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).record_gm107_quarantine(gpu_id, req);
         });
     }
 }
 
-/// Confirms PGRAPH reset and clears any GM107 quarantine owned by `pci`'s GPU BEFORE loading
-/// firmware, booting FECS/GPCCS, or reusing scratch VRAM. Caller holds `nv_rs_rm_api_lock` and
-/// register I/O serialization.
+/// Confirms all required GM107 resets (PFIFO/CE and/or PGRAPH) and clears any GM107
+/// quarantine owned by `pci`'s GPU BEFORE retiring a retained flush page, loading
+/// firmware, booting FECS/GPCCS, or reusing scratch VRAM. Caller holds `nv_rs_rm_api_lock`
+/// and register I/O serialization.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn clear_gm107_quarantine(pci: *mut core::ffi::c_void) -> Result<(), i32> {
     unsafe {
@@ -3263,6 +3271,53 @@ pub(crate) unsafe fn clear_gm107_quarantine(pci: *mut core::ffi::c_void) -> Resu
         with_rmapi_node_lock(|| {
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_gm107_quarantine(gpu_id, pci)
         })
+    }
+}
+
+/// Snapshot of teardown gates required before a detached Pascal/GM107 flush page may be
+/// closed on a still-connected removed PCI device:
+/// `(gpu_id, teardown_ready, gm107_pmc_clear_mask, gm107_halt_gr)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pascal_flush_teardown_gate(
+    pci: *mut core::ffi::c_void,
+) -> (u32, bool, u32, bool) {
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return (u32::MAX, false, 0, false);
+        }
+        with_rmapi_node_lock(|| {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            let teardown_ready =
+                engines.by_gpu(gpu_id).is_none() && !engines.has_non_gm107_pending_teardown(gpu_id);
+            let req = engines.gm107_quarantine_req(gpu_id);
+            (gpu_id, teardown_ready, req.pmc_clear_mask(), req.need_pgraph_reset)
+        })
+    }
+}
+
+/// Clears GM107 quarantine bits whose `NV_PMC_ENABLE` reset readback was already confirmed
+/// under serialized removed-PCI cleanup.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn clear_gm107_quarantine_confirmed(
+    gpu_id: u32,
+    confirmed_pmc_mask: u32,
+    confirmed_pgraph_halt: bool,
+) {
+    if gpu_id == u32::MAX || confirmed_pmc_mask == 0 {
+        return;
+    }
+    unsafe {
+        with_rmapi_node_lock(|| {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_gm107_quarantine_confirmed(
+                gpu_id,
+                confirmed_pmc_mask,
+                confirmed_pgraph_halt,
+            );
+        });
     }
 }
 

@@ -1851,6 +1851,27 @@ fn load_gm107_falcon_dmem_imem(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct Gm107BootQuarantine {
+    need_pgraph_reset: bool,
+    need_pfifo_ce_mask: u32,
+}
+
+impl Gm107BootQuarantine {
+    #[cfg(not(nv_rs_edu_guest))]
+    const fn is_empty(self) -> bool {
+        !self.need_pgraph_reset && self.need_pfifo_ce_mask == 0
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    const fn into_req(self) -> crate::rmapi_engine::Gm107QuarantineReq {
+        crate::rmapi_engine::Gm107QuarantineReq {
+            need_pgraph_reset: self.need_pgraph_reset,
+            need_pfifo_ce_mask: self.need_pfifo_ce_mask,
+        }
+    }
+}
+
 /// Unpacks GM107 netlist `0x1147e08` from `gm20x.fw`, resets GR, replays `sw_non_ctx_load`,
 /// boots FECS and GPCCS in non-secure mode (`_nv027341rm`/`_nv029616rm`/`_nv027644rm`/
 /// `_nv033527rm`/`_nv033345rm`), discovers `main_ctx_size` via FECS method `0x10`, and
@@ -1859,7 +1880,7 @@ fn load_gm107_falcon_dmem_imem(
 fn boot_gm107_gr_nonsecure(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
-    quarantine_out: &mut bool,
+    quarantine_out: &mut Gm107BootQuarantine,
 ) -> Result<(u64, Gm107NetlistAlloc), i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
     use nv_rs_core::gpu::gr_netlist;
@@ -2021,10 +2042,11 @@ fn boot_gm107_gr_nonsecure(
     if let Err(err) = pfifo_res {
         // Hold PFIFO (bit 8) and copy engines cleanly in reset (`pmc & !fifo_ce_mask`) on every
         // failure exit after PFIFO/CE enable so PFIFO is never left running with partial interrupt
-        // or PBDMA programming; quarantine the GPU if reset readback cannot be confirmed. A later
-        // boot attempt resets PFIFO through PMC bit 8 and reprograms it cleanly.
+        // or PBDMA programming; quarantine the GPU with the exact PFIFO+CE reset mask if readback
+        // cannot confirm those bits are clear. A later retry confirms PFIFO+CE reset BEFORE
+        // retiring any retained flush page or enabling Bus Master.
         if !restore_gm107_pmc_enable(guard, pmc & !fifo_ce_mask) {
-            *quarantine_out = true;
+            quarantine_out.need_pfifo_ce_mask |= fifo_ce_mask;
         }
         return Err(err);
     }
@@ -2306,8 +2328,13 @@ fn boot_gm107_gr_nonsecure(
         Ok(main_ctx_size) => Ok((main_ctx_size, alloc)),
         Err(err) => {
             let gr_halted = halt_gm107_gr_engines(guard);
-            if !gr_halted || !restore_gm107_pmc_enable(guard, pmc & !(1u32 << 12)) {
-                *quarantine_out = true;
+            let pmc_restored = restore_gm107_pmc_enable(guard, pmc & !(1u32 << 12));
+            if !gr_halted {
+                quarantine_out.need_pgraph_reset = true;
+            }
+            if !pmc_restored {
+                quarantine_out.need_pgraph_reset = true;
+                quarantine_out.need_pfifo_ce_mask |= fifo_ce_mask;
             }
             Err(err)
         }
@@ -2726,48 +2753,51 @@ enum PascalFlushOwnerState<P> {
     Reserved(*mut core::ffi::c_void),
     Retiring(*mut core::ffi::c_void),
     Retained(P),
+    /// Removed binding whose initial removal quiesce/clear could not confirm safety.
+    /// Transitioned IN PLACE on the exact slot pre-reserved by `begin_prepare()`, so
+    /// detaching can never overflow or discard a cleanup handle. Owned and retried
+    /// after unbind by `nv_rs_gpu_owner`'s cleanup worker under PCI lifecycle
+    /// serialization until verified quiescence + address clear or permanent disconnect.
+    Detached(P),
 }
 
 impl<P: FlushPageToken> PascalFlushOwnerState<P> {
     fn pci(&self) -> *mut core::ffi::c_void {
         match self {
             Self::Reserved(pci) | Self::Retiring(pci) => *pci,
-            Self::Retained(page) => page.pci(),
+            Self::Retained(page) | Self::Detached(page) => page.pci(),
         }
     }
 }
 
-/// Active per-PCI-binding flush-page ownership table paired with a separate detached
-/// retention table for removed bindings whose hardware quiescence could not be confirmed.
-/// Keying active entries by `pci` (never by `gpu_registry` slot index) ensures a retained
-/// page from a prior binding can never block a recycled registry slot or another GPU.
+enum ReclaimStart<P> {
+    None,
+    InFlight,
+    Page(P),
+}
+
+/// Unified per-PCI-binding flush-page ownership table.
+///
+/// Capacity is reserved in `begin_prepare()` BEFORE DMA is allocated or programmed
+/// (returning `-ENOSPC` if full). Every subsequent state transition (`Reserved ->
+/// Retained -> Retiring -> Detached -> Retiring -> None`) mutates that exact slot
+/// IN PLACE, eliminating separate detached-table overflow and keeping detached pages
+/// reclaimable after unbind without blocking other PCI bindings.
 struct PascalFlushOwnerTable<P> {
-    active: [Option<PascalFlushOwnerState<P>>; crate::gpu_registry::MAX_GPUS * 2],
-    detached: [Option<P>; crate::gpu_registry::MAX_GPUS],
+    entries: [Option<PascalFlushOwnerState<P>>; crate::gpu_registry::MAX_GPUS * 2],
 }
 
 impl<P> PascalFlushOwnerTable<P> {
     const fn new() -> Self {
         Self {
-            active: [const { None }; crate::gpu_registry::MAX_GPUS * 2],
-            detached: [const { None }; crate::gpu_registry::MAX_GPUS],
+            entries: [const { None }; crate::gpu_registry::MAX_GPUS * 2],
         }
-    }
-
-    fn park_detached(&mut self, page: P) -> Option<P> {
-        for slot in self.detached.iter_mut() {
-            if slot.is_none() {
-                *slot = Some(page);
-                return None;
-            }
-        }
-        Some(page)
     }
 }
 
 impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
     fn begin_prepare(&mut self, pci: *mut core::ffi::c_void) -> Result<Option<P>, i32> {
-        for slot in self.active.iter_mut() {
+        for slot in self.entries.iter_mut() {
             if slot.as_ref().is_some_and(|state| state.pci() == pci) {
                 return match slot.take() {
                     Some(PascalFlushOwnerState::Retained(page)) => {
@@ -2782,17 +2812,17 @@ impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
                 };
             }
         }
-        for slot in self.active.iter_mut() {
+        for slot in self.entries.iter_mut() {
             if slot.is_none() {
                 *slot = Some(PascalFlushOwnerState::Reserved(pci));
                 return Ok(None);
             }
         }
-        Err(-16)
+        Err(-28)
     }
 
     fn cancel(&mut self, pci: *mut core::ffi::c_void) {
-        for slot in self.active.iter_mut() {
+        for slot in self.entries.iter_mut() {
             if matches!(slot, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
                 *slot = None;
                 return;
@@ -2801,7 +2831,7 @@ impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
     }
 
     fn begin_retire(&mut self, pci: *mut core::ffi::c_void) -> Result<(), i32> {
-        for slot in self.active.iter_mut() {
+        for slot in self.entries.iter_mut() {
             if matches!(slot, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
                 *slot = Some(PascalFlushOwnerState::Retiring(pci));
                 return Ok(());
@@ -2812,7 +2842,7 @@ impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
 
     fn retain_reserved(&mut self, page: P) -> Result<(), P> {
         let pci = page.pci();
-        for slot in self.active.iter_mut() {
+        for slot in self.entries.iter_mut() {
             if matches!(slot, Some(PascalFlushOwnerState::Reserved(owner)) if *owner == pci) {
                 *slot = Some(PascalFlushOwnerState::Retained(page));
                 return Ok(());
@@ -2826,8 +2856,8 @@ impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
         pci: *mut core::ffi::c_void,
         reserve: bool,
         retained: Option<P>,
-    ) -> Result<(), (i32, Option<P>)> {
-        for slot in self.active.iter_mut() {
+    ) -> Result<(), i32> {
+        for slot in self.entries.iter_mut() {
             if matches!(slot, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci) {
                 *slot = retained
                     .map(PascalFlushOwnerState::Retained)
@@ -2835,46 +2865,70 @@ impl<P: FlushPageToken> PascalFlushOwnerTable<P> {
                 return Ok(());
             }
         }
-        let overflow = retained.and_then(|page| self.park_detached(page));
-        Err((-16, overflow))
+        if let Some(page) = retained {
+            self.retain_retiring(page);
+        }
+        Err(-16)
     }
 
-    fn retain_retiring(&mut self, page: P) -> Option<P> {
+    fn retain_retiring(&mut self, page: P) {
         let pci = page.pci();
-        for slot in self.active.iter_mut() {
-            if matches!(slot, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci) {
+        for slot in self.entries.iter_mut() {
+            if matches!(
+                slot,
+                Some(PascalFlushOwnerState::Retiring(owner) | PascalFlushOwnerState::Reserved(owner))
+                    if *owner == pci
+            ) {
                 *slot = Some(PascalFlushOwnerState::Retained(page));
-                return None;
+                return;
             }
         }
-        if !self
-            .active
-            .iter()
-            .any(|slot| slot.as_ref().is_some_and(|state| state.pci() == pci))
-        {
-            for slot in self.active.iter_mut() {
-                if slot.is_none() {
-                    *slot = Some(PascalFlushOwnerState::Retained(page));
-                    return None;
-                }
+        for slot in self.entries.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(PascalFlushOwnerState::Retained(page));
+                return;
             }
         }
-        self.park_detached(page)
+        // Capacity is pre-reserved in `begin_prepare()` and never cleared by another path
+        // while a page is in flight, so every caller is guaranteed to match its slot above.
+        debug_assert!(
+            false,
+            "PascalFlushOwnerTable missing pre-reserved slot for retiring page"
+        );
+        core::mem::forget(page);
     }
 
-    fn take_for_remove(&mut self, pci: *mut core::ffi::c_void) -> Option<P> {
-        for slot in self.active.iter_mut() {
+    fn begin_reclaim(&mut self, pci: *mut core::ffi::c_void) -> ReclaimStart<P> {
+        for slot in self.entries.iter_mut() {
             if !slot.as_ref().is_some_and(|state| state.pci() == pci) {
                 continue;
             }
-            match slot.take() {
-                Some(PascalFlushOwnerState::Retained(page)) => return Some(page),
-                Some(PascalFlushOwnerState::Reserved(_))
-                | Some(PascalFlushOwnerState::Retiring(_))
-                | None => {}
+            return match slot.take() {
+                Some(PascalFlushOwnerState::Retained(page) | PascalFlushOwnerState::Detached(page)) => {
+                    *slot = Some(PascalFlushOwnerState::Retiring(pci));
+                    ReclaimStart::Page(page)
+                }
+                Some(other) => {
+                    *slot = Some(other);
+                    ReclaimStart::InFlight
+                }
+                None => ReclaimStart::None,
+            };
+        }
+        ReclaimStart::None
+    }
+
+    fn finish_reclaim(&mut self, pci: *mut core::ffi::c_void, keep_detached: Option<P>) -> bool {
+        for slot in self.entries.iter_mut() {
+            if matches!(slot, Some(PascalFlushOwnerState::Retiring(owner)) if *owner == pci) {
+                *slot = keep_detached.map(PascalFlushOwnerState::Detached);
+                return true;
             }
         }
-        None
+        if let Some(page) = keep_detached {
+            self.retain_retiring(page);
+        }
+        false
     }
 }
 
@@ -2951,20 +3005,13 @@ impl PascalFlushOwnerStore {
         let res = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }
             .transition_marker(pci, reserve, retained);
         Self::unlock(flags);
-        match res {
-            Ok(()) => Ok(()),
-            Err((err, overflow)) => {
-                drop(overflow);
-                Err(err)
-            }
-        }
+        res
     }
 
     fn retain_retiring(page: PascalFlushPage) {
         let flags = Self::lock();
-        let overflow = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.retain_retiring(page);
+        unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.retain_retiring(page);
         Self::unlock(flags);
-        drop(overflow);
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3015,31 +3062,128 @@ impl PascalFlushOwnerStore {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    fn reclaim_for_pci(pci: *mut core::ffi::c_void, teardown_ok: bool, pci_quiesce: i32) {
-        loop {
-            let flags = Self::lock();
-            let taken = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.take_for_remove(pci);
-            Self::unlock(flags);
-            let Some(page) = taken else {
-                break;
-            };
-            if let Err(unreclaimed) = Self::retire_removed_page(page, teardown_ok, pci_quiesce) {
+    fn retain_pci_for_flush_retry(pci: *mut core::ffi::c_void) {
+        use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
+        unsafe extern "C" {
+            fn nv_rs_pci_retain_pascal_flush(
+                pci: *mut core::ffi::c_void,
+                flush_reg: u32,
+                gm107_clear_mask: u32,
+                gm107_halt_gr: bool,
+                teardown_ready: bool,
+            );
+        }
+        let (_gpu_id, teardown_ready, gm107_clear_mask, gm107_halt_gr) =
+            unsafe { crate::rmapi_node::pascal_flush_teardown_gate(pci) };
+        unsafe {
+            nv_rs_pci_retain_pascal_flush(
+                pci,
+                FLUSH_ADDRESS_REGISTER,
+                gm107_clear_mask,
+                gm107_halt_gr,
+                teardown_ready,
+            );
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn reclaim_for_pci(pci: *mut core::ffi::c_void, teardown_ok: bool, pci_quiesce: i32) -> bool {
+        let flags = Self::lock();
+        let start = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.begin_reclaim(pci);
+        Self::unlock(flags);
+        let page = match start {
+            ReclaimStart::None => return true,
+            ReclaimStart::InFlight => {
+                Self::retain_pci_for_flush_retry(pci);
+                return false;
+            }
+            ReclaimStart::Page(page) => page,
+        };
+        match Self::retire_removed_page(page, teardown_ok, pci_quiesce) {
+            Ok(()) => {
                 let flags = Self::lock();
-                let overflow =
-                    unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.park_detached(unreclaimed);
+                let ok = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.finish_reclaim(pci, None);
                 Self::unlock(flags);
-                drop(overflow);
+                debug_assert!(ok);
+                true
+            }
+            Err(unreclaimed) => {
+                let flags = Self::lock();
+                let ok = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }
+                    .finish_reclaim(pci, Some(unreclaimed));
+                Self::unlock(flags);
+                debug_assert!(ok);
+                Self::retain_pci_for_flush_retry(pci);
+                false
             }
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn retry_reclaim_detached(pci: *mut core::ffi::c_void) -> i32 {
+        use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
+        unsafe extern "C" {
+            fn nv_rs_pci_drain_removed_pascal_flush(
+                pci: *mut core::ffi::c_void,
+                flush_reg: u32,
+                gm107_clear_mask: u32,
+                gm107_halt_gr: bool,
+                teardown_ready: bool,
+            ) -> i32;
+        }
+        let flags = Self::lock();
+        let start = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.begin_reclaim(pci);
+        Self::unlock(flags);
+        let mut page = match start {
+            ReclaimStart::None => return 1,
+            ReclaimStart::InFlight => return 0,
+            ReclaimStart::Page(page) => page,
+        };
+        let (gpu_id, teardown_ready, gm107_clear_mask, gm107_halt_gr) =
+            unsafe { crate::rmapi_node::pascal_flush_teardown_gate(pci) };
+        let drain_rc = unsafe {
+            nv_rs_pci_drain_removed_pascal_flush(
+                page.pci,
+                FLUSH_ADDRESS_REGISTER,
+                gm107_clear_mask,
+                gm107_halt_gr,
+                teardown_ready,
+            )
+        };
+        if drain_rc == 0 || drain_rc == 2 {
+            if unsafe { page.dma.force_close() }.is_ok() {
+                let flags = Self::lock();
+                let ok = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.finish_reclaim(pci, None);
+                Self::unlock(flags);
+                debug_assert!(ok);
+                if drain_rc == 0 && gm107_clear_mask != 0 && gpu_id != u32::MAX {
+                    unsafe {
+                        crate::rmapi_node::clear_gm107_quarantine_confirmed(
+                            gpu_id,
+                            gm107_clear_mask,
+                            gm107_halt_gr,
+                        );
+                    }
+                }
+                return if drain_rc == 2 { 2 } else { 1 };
+            }
+        }
+        let flags = Self::lock();
+        let ok = unsafe { &mut *PASCAL_FLUSH_OWNERS.0.get() }.finish_reclaim(pci, Some(page));
+        Self::unlock(flags);
+        debug_assert!(ok);
+        0
     }
 }
 
 /// PCI-removal cleanup hook invoked from `nv_rs_gpu_owner_remove_quiesce` under
 /// `owner->operation`, right after teardown retry and PCI DMA quiesce and before
-/// `nv_rs_pci_mark_removed`. Frees any retained Pascal/GM107 flush page ONLY when
-/// hardware safety is confirmed (`pci_quiesce == 2` disconnect or `pci_quiesce == 1 &&
-/// teardown_ok` with verified BAR0 clear); otherwise detaches it from active ownership
-/// so recycled `gpu_registry` slots are never blocked.
+/// `nv_rs_pci_mark_removed`. Returns `true` when no retained flush page remains
+/// (absent or safely closed after confirmed disconnect or verified BM=0 +
+/// `FLUSH_ADDRESS_REGISTER == 0`), or `false` when the page has been detached IN PLACE
+/// and requires `nv_rs_gpu_owner`'s serialized post-unbind retry worker.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -3047,11 +3191,11 @@ pub unsafe extern "C" fn nv_rs_gpu_reclaim_pascal_flush(
     pci: *mut core::ffi::c_void,
     teardown_ok: bool,
     pci_quiesce: i32,
-) {
+) -> bool {
     if pci.is_null() {
-        return;
+        return true;
     }
-    PascalFlushOwnerStore::reclaim_for_pci(pci, teardown_ok, pci_quiesce);
+    PascalFlushOwnerStore::reclaim_for_pci(pci, teardown_ok, pci_quiesce)
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -3060,7 +3204,32 @@ pub unsafe extern "C" fn nv_rs_gpu_reclaim_pascal_flush(
     _pci: *mut core::ffi::c_void,
     _teardown_ok: bool,
     _pci_quiesce: i32,
-) {
+) -> bool {
+    true
+}
+
+/// Post-unbind cleanup retry hook invoked from `nv_rs_gpu_owner`'s serialized
+/// `retry_worker` when `nv_rs_gpu_reclaim_pascal_flush` parked a detached flush page.
+/// Returns `0` while still pending retry, `1` once reclaimed via verified PCI quiescence
+/// + `FLUSH_ADDRESS_REGISTER == 0` readback, or `2` once reclaimed via permanent disconnect.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_reclaim_pascal_flush(
+    pci: *mut core::ffi::c_void,
+) -> i32 {
+    if pci.is_null() {
+        return 1;
+    }
+    PascalFlushOwnerStore::retry_reclaim_detached(pci)
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_retry_reclaim_pascal_flush(
+    _pci: *mut core::ffi::c_void,
+) -> i32 {
+    1
 }
 
 struct PascalFlushRetireFailure {
@@ -3380,7 +3549,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
-    let mut gm107_quarantine = false;
+    let mut gm107_quarantine = Gm107BootQuarantine::default();
     let init_res: Result<(u64, Option<Gm107NetlistAlloc>), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -3501,9 +3670,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             drop(guard);
             #[cfg(not(nv_rs_edu_guest))]
-            if gm107_quarantine {
+            if !gm107_quarantine.is_empty() {
                 let _api = unsafe { ApiGuard::acquire() };
-                unsafe { crate::rmapi_node::record_gm107_quarantine(pci) };
+                unsafe {
+                    crate::rmapi_node::record_gm107_quarantine(pci, gm107_quarantine.into_req())
+                };
             }
             #[cfg(nv_rs_edu_guest)]
             let _ = gm107_quarantine;
@@ -3520,14 +3691,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // confirmed), while leaving `runtime == true` running for golden activation.
     if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 && !runtime {
         if !halt_gm107_gr_engines(&mut guard) {
-            gm107_quarantine = true;
+            gm107_quarantine.need_pgraph_reset = true;
         }
     }
     drop(guard);
     #[cfg(not(nv_rs_edu_guest))]
-    if gm107_quarantine {
+    if !gm107_quarantine.is_empty() {
         let _api = unsafe { ApiGuard::acquire() };
-        unsafe { crate::rmapi_node::record_gm107_quarantine(pci) };
+        unsafe { crate::rmapi_node::record_gm107_quarantine(pci, gm107_quarantine.into_req()) };
     }
     #[cfg(nv_rs_edu_guest)]
     let _ = (gm107_quarantine, probed_topology);
@@ -3563,7 +3734,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             .lock_register_io()
                             .is_ok_and(|mut g| halt_gm107_gr_engines(&mut g));
                         if !halted {
-                            crate::rmapi_node::record_gm107_quarantine(pci);
+                            crate::rmapi_node::record_gm107_quarantine(
+                                pci,
+                                crate::rmapi_engine::Gm107QuarantineReq::PGRAPH,
+                            );
                         }
                     }
                     return Err(err);
@@ -4231,7 +4405,10 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod pm_verify_tests {
-    use super::{verify_boot0_alive, FlushPageToken, PascalFlushOwnerTable};
+    use super::{
+        verify_boot0_alive, FlushPageToken, PascalFlushOwnerState, PascalFlushOwnerTable,
+        ReclaimStart,
+    };
 
     #[test]
     fn boot0_alive_accepts_exact_match_and_rejects_lost_gpu() {
@@ -4255,7 +4432,7 @@ mod pm_verify_tests {
     }
 
     #[test]
-    fn pascal_flush_table_preserves_same_pci_retry_and_never_blocks_new_pci_on_remove() {
+    fn pascal_flush_table_detaches_in_place_remains_reclaimable_and_never_blocks_new_pci() {
         let mut table = PascalFlushOwnerTable::<FakeFlushPage>::new();
         let pci_a = 0x1000usize as *mut core::ffi::c_void;
         let pci_b = 0x2000usize as *mut core::ffi::c_void;
@@ -4280,27 +4457,94 @@ mod pm_verify_tests {
         assert_eq!(retry2.id, 1);
         assert!(table.transition_marker(pci_a, true, None).is_ok());
 
-        // Retain again, then simulate PCI removal of pci_a without confirmed safety:
-        // page moves to detached (not freed) while active is completely cleared.
+        // Retain again, then simulate PCI removal of pci_a whose initial drain/readback fails:
+        // page transitions IN PLACE to Detached without dropping the handle.
         assert!(table
             .retain_reserved(FakeFlushPage {
                 pci: pci_a as usize,
                 id: 2,
             })
             .is_ok());
-        // Even before removal finishes, a different PCI token pci_b (recycled registry slot) is
-        // never blocked with -16.
+        // Even before removal finishes, a different PCI token pci_b is never blocked.
         assert_eq!(table.begin_prepare(pci_b), Ok(None));
         table.cancel(pci_b);
 
-        let removed = table.take_for_remove(pci_a).expect("page taken on removal");
+        let removed = match table.begin_reclaim(pci_a) {
+            ReclaimStart::Page(page) => page,
+            _ => panic!("expected retained page on removal"),
+        };
         assert_eq!(removed.id, 2);
-        assert!(table.take_for_remove(pci_a).is_none());
-        assert!(table.park_detached(removed).is_none());
+        assert!(table.finish_reclaim(pci_a, Some(removed)));
+        assert!(table.entries.iter().any(|slot| matches!(
+            slot,
+            Some(PascalFlushOwnerState::Detached(page)) if page.id == 2
+        )));
 
-        // Rebind into the same registry slot with a new PCI token pci_b succeeds cleanly.
+        // A detached old-PCI entry never blocks a new PCI token pci_b (recycled registry slot).
         assert_eq!(table.begin_prepare(pci_b), Ok(None));
-        assert!(table.detached.iter().flatten().any(|p| p.id == 2));
         table.cancel(pci_b);
+
+        // Post-unbind retry #1 fails drain: page stays Detached in the same slot (not dropped).
+        let retry_fail = match table.begin_reclaim(pci_a) {
+            ReclaimStart::Page(page) => page,
+            _ => panic!("detached page must remain reclaimable on post-unbind retry"),
+        };
+        assert_eq!(retry_fail.id, 2);
+        assert!(table.finish_reclaim(pci_a, Some(retry_fail)));
+
+        // Post-unbind retry #2 confirms quiescence + address clear (or disconnect):
+        // DMA closes and the slot is completely freed.
+        let retry_ok = match table.begin_reclaim(pci_a) {
+            ReclaimStart::Page(page) => page,
+            _ => panic!("detached page must stay reclaimable across repeated retries"),
+        };
+        assert_eq!(retry_ok.id, 2);
+        assert!(table.finish_reclaim(pci_a, None));
+        assert!(matches!(table.begin_reclaim(pci_a), ReclaimStart::None));
+        assert!(table.entries.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn pascal_flush_table_prereserves_capacity_and_never_overflows_on_detach() {
+        let mut table = PascalFlushOwnerTable::<FakeFlushPage>::new();
+        let cap = table.entries.len();
+
+        // Fill every single slot with retained pages (100% table saturation).
+        for i in 0..cap {
+            let pci = ((i + 1) * 0x1000) as *mut core::ffi::c_void;
+            assert_eq!(table.begin_prepare(pci), Ok(None));
+            assert!(table
+                .retain_reserved(FakeFlushPage {
+                    pci: pci as usize,
+                    id: i as u32,
+                })
+                .is_ok());
+        }
+
+        // One more unrelated PCI token is rejected with -ENOSPC BEFORE allocating/programming DMA.
+        let overflow_pci = ((cap + 1) * 0x1000) as *mut core::ffi::c_void;
+        assert_eq!(table.begin_prepare(overflow_pci), Err(-28));
+
+        // Detaching ALL 64 saturated entries IN PLACE succeeds with zero overflow or lost handles.
+        for i in 0..cap {
+            let pci = ((i + 1) * 0x1000) as *mut core::ffi::c_void;
+            let page = match table.begin_reclaim(pci) {
+                ReclaimStart::Page(p) => p,
+                _ => panic!("missing retained page for slot {i}"),
+            };
+            assert!(table.finish_reclaim(pci, Some(page)));
+        }
+        assert_eq!(table.begin_prepare(overflow_pci), Err(-28));
+
+        // Reclaiming one detached entry frees its slot so a new PCI token can prepare cleanly.
+        let first_pci = 0x1000usize as *mut core::ffi::c_void;
+        let reclaimed = match table.begin_reclaim(first_pci) {
+            ReclaimStart::Page(p) => p,
+            _ => panic!("expected detached entry for first_pci"),
+        };
+        assert_eq!(reclaimed.id, 0);
+        assert!(table.finish_reclaim(first_pci, None));
+        assert_eq!(table.begin_prepare(overflow_pci), Ok(None));
+        table.cancel(overflow_pci);
     }
 }

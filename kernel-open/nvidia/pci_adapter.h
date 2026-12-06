@@ -36,6 +36,12 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
+void nv_rs_pci_retain_pascal_flush(struct nv_rs_pci *pci, u32 flush_reg,
+                                   u32 gm107_clear_mask, bool gm107_halt_gr,
+                                   bool teardown_ready);
+int nv_rs_pci_drain_removed_pascal_flush(struct nv_rs_pci *pci, u32 flush_reg,
+                                         u32 gm107_clear_mask, bool gm107_halt_gr,
+                                         bool teardown_ready);
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
                                u32 slot, u32 function, bool *present);
 /* Read-only target config access. Missing target is ENOENT, disconnected owner

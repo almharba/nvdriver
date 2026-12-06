@@ -150,5 +150,26 @@ int main(void){
  p.disconnected=true;
  CHECK(!nv_rs_pci_drain_removed_dma(lease));
  nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+
+ /* A retained Pascal flush page stays pinned through remove(), blocks premature
+  * reclaim while locked/bound/unready, reclaims on disconnect, and releases BAR0
+  * so a later probe of the same PCI function succeeds cleanly. */
+ p=initial();p.pcie=true;
+ CHECK(!nv_rs_pci_open(&p,&lease));
+ nv_rs_pci_retain_pascal_flush(lease,0x100c10u,0x100u,false,true);
+ CHECK(fixture_pci_module_refs==1);
+ nv_rs_pci_mark_removed(lease);
+ p.dev.locked=true;
+ CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,0x100u,false,true)==-EBUSY);
+ p.dev.locked=false;
+ CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,0x100u,false,true)==-EBUSY);
+ p.driver=NULL;
+ CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,0x100u,false,false)==-EBUSY);
+ p.disconnected=true;
+ CHECK(nv_rs_pci_drain_removed_pascal_flush(lease,0x100c10u,0x100u,false,false)==2);
+ nv_rs_pci_put(lease);clean(&p);CHECK(fixture_pci_module_refs==0);
+ p.disconnected=false;p.driver=&own;
+ CHECK(!nv_rs_pci_open(&p,&second_lease));
+ nv_rs_pci_mark_removed(second_lease);nv_rs_pci_put(second_lease);clean(&p);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

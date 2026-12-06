@@ -1376,7 +1376,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                             let _ = iface.channel_destroy(h);
                             return nv_rs_core::rmapi::status::NO_MEMORY.0;
                         };
-                        let Some(gpfifo_va) = iface.alloc_internal_gpu_va(gpfifo_bytes, 0x1000)
+                        let Some(gpfifo_va) =
+                            iface.alloc_internal_gpu_va(gpu_id, gpfifo_bytes, 0x1000)
                         else {
                             let _ = iface.channel_destroy(h);
                             return nv_rs_core::rmapi::status::NO_MEMORY.0;
@@ -1384,7 +1385,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                         let Some(root_slot) =
                             crate::rmapi_node::reserve_uvm_channel_initial_root(gpu_id, pde3)
                         else {
-                            let _ = iface.free_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                            let _ = iface.free_internal_gpu_va(gpu_id, gpfifo_va, gpfifo_bytes);
                             let _ = iface.channel_destroy(h);
                             return nv_rs_core::rmapi::status::NO_MEMORY.0;
                         };
@@ -1402,7 +1403,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 crate::rmapi_node::cancel_uvm_channel_initial_root(
                                     root_slot, gpu_id, pde3,
                                 );
-                                let _ = iface.free_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                                let _ =
+                                    iface.free_internal_gpu_va(gpu_id, gpfifo_va, gpfifo_bytes);
                                 let _ = iface.channel_destroy(h);
                                 return nv_rs_core::rmapi::status::NO_MEMORY.0;
                             }
@@ -1440,7 +1442,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
                                 gpfifo_va,
                                 gpfifo_bytes,
                             ) {
-                                let freed = iface.free_internal_gpu_va(gpfifo_va, gpfifo_bytes);
+                                let freed =
+                                    iface.free_internal_gpu_va(gpu_id, gpfifo_va, gpfifo_bytes);
                                 debug_assert!(freed);
                             } else {
                                 let retained = iface.retain_unconfirmed_gpfifo_va(
