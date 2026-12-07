@@ -108,3 +108,50 @@ impl Drop for LoadedPack {
         unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
     }
 }
+
+/// A plain firmware file loaded through the Linux firmware loader, for the
+/// legacy GR bootloader/signature records that are not in the packed container.
+pub struct LoadedFirmware {
+    handle: NonNull<c_void>,
+    data: NonNull<u8>,
+    size: usize,
+}
+
+impl LoadedFirmware {
+    /// Request and keep a firmware file for the lifetime of the value.
+    /// # Safety
+    /// `pci` is the live adapter token of the calling owner, `path_cstr` is
+    /// NUL-terminated, and the caller is in sleepable process context without
+    /// spinlocks held.
+    pub unsafe fn request(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, i32> {
+        unsafe {
+            let mut data = core::ptr::null();
+            let mut size = 0;
+            let mut handle = core::ptr::null_mut();
+            let error =
+                nv_rs_firmware_request(pci, path_cstr.as_ptr(), &mut data, &mut size, &mut handle);
+            if error != 0 {
+                return Err(error);
+            }
+            let (Some(handle), Some(data)) = (NonNull::new(handle), NonNull::new(data.cast_mut()))
+            else {
+                if !handle.is_null() {
+                    nv_rs_firmware_release(handle);
+                }
+                return Err(-5);
+            };
+            Ok(Self { handle, data, size })
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // The loader keeps the buffer alive and unchanged until release.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for LoadedFirmware {
+    fn drop(&mut self) {
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+    }
+}

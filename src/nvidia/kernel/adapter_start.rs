@@ -1705,10 +1705,46 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// Non-secure GR boot outcome: `0` started, otherwise the failure code as `u32`.
+const NOTE_LEGACY_FECS_BOOT: u32 = 0x4c47_0009;
+/// FECS IMEM capacity (`0x409620`, low 16 bits) | GPCCS IMEM capacity (`0x41a620`) << 16.
+const NOTE_LEGACY_IMEM_CAP: u32 = 0x4c47_000a;
+/// FECS `CPUCTL` (`0x409100`) read after a failed non-secure boot.
+const NOTE_LEGACY_FECS_CPUCTL: u32 = 0x4c47_000b;
+/// GM200 ACR: WPR1 start in 4 KiB pages.
+const NOTE_LEGACY_WPR: u32 = 0x4c47_000c;
+/// GM200 ACR: HS Falcon `CPUCTL` after the boot wait.
+const NOTE_LEGACY_HS_CPUCTL: u32 = 0x4c47_000d;
+/// GM200 ACR: HS Falcon `MAILBOX1`.
+const NOTE_LEGACY_HS_MB1: u32 = 0x4c47_000e;
+/// GM200 ACR: FECS `MAILBOX0` after the HS bootstrap.
+const NOTE_LEGACY_FECS_MB0: u32 = 0x4c47_000f;
+/// GM200 ACR: GPCCS `MAILBOX0` after the HS bootstrap.
+const NOTE_LEGACY_GPCCS_MB0: u32 = 0x4c47_0010;
+/// GM200 ACR: last PMU instance-bind status (bits 14:12 of `0x10a20c`).
+const NOTE_LEGACY_INST_BIND: u32 = 0x4c47_0011;
+/// GM200 ACR: last completed step (1 compose, 2 instance, 3 WPR write,
+/// 4 instance write, 5 HS unpack/signature, 6 descriptor, 7 PIO load,
+/// 8 PMU reset, 9 bind, 10 boot).
+const NOTE_LEGACY_ACR_STAGE: u32 = 0x4c47_0012;
+/// GM32 ACR: result of reading the last PRAMIN address (Ok value or Err as u32).
+const NOTE_LEGACY_PRAMIN_PROBE: u32 = 0x4c47_0013;
+/// GM200 ACR: PMU CPUCTL before the reset.
+const NOTE_LEGACY_PMU_CPUCTL: u32 = 0x4c47_0014;
+/// GM200 ACR: PMU reset-allowed register (`0x10a3c4`).
+const NOTE_LEGACY_RESET_ALLOWED: u32 = 0x4c47_0015;
+/// GM200 ACR: PMU `HWCFG` (`0x10a108`).
+const NOTE_LEGACY_PMU_HWCFG: u32 = 0x4c47_0016;
+/// GM200 ACR: first DMEM0 word read back after writing the descriptor.
+const NOTE_LEGACY_DMEM0: u32 = 0x4c47_0017;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 const GM107_NETLIST_DESCRIPTOR: u32 = 0x114_7e08;
-const GM107_NETLIST_MAX_BYTES: usize = 0x1_4000;
+/// First Maxwell 2 (`GM20x`) netlist in the 580.178.04 container. It has the same
+/// region layout as the validated GM107 netlist but carries the `GM20x` FECS/GPCCS
+/// images (GPCCS IMEM 10,103 B instead of 9,309 B).
+const GM20X_NETLIST_DESCRIPTOR: u32 = 0x114_7f_d0;
+const MAXWELL_NETLIST_MAX_BYTES: usize = 0x1_4000;
 
 struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
@@ -1718,7 +1754,7 @@ struct LegacyAcrScratch {
 
 struct Gm107NetlistScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
-    decoded: [u8; GM107_NETLIST_MAX_BYTES],
+    decoded: [u8; MAXWELL_NETLIST_MAX_BYTES],
 }
 
 struct Gm107NetlistAlloc {
@@ -1813,15 +1849,19 @@ fn load_gm107_falcon_dmem_imem(
     imem_size_reg: u32,
     dmem: &[u8],
     imem: &[u8],
+    secure_imem: bool,
 ) -> Result<(), i32> {
-    // `_nv027341rm` / `_nv029616rm`: non-secure DMEM + IMEM load with auto-increment & tag writes.
+    // `_nv027341rm` / `_nv029616rm`: DMEM + IMEM load with auto-increment & tag writes.
+    // `secure_imem` sets bit 28 of the IMEM control word; it is the SEC bit the HS
+    // loader also uses for its app code and is required to write IMEM on parts whose
+    // `priv_sec_en` fuse is set (GM200).
     let imem_cap = guard.read(imem_size_reg)?;
     if imem_cap == u32::MAX || (imem_cap & 0xfff0_0000) == 0xbad0_0000 {
         return Err(-5);
     }
     let imem_blocks = imem_cap & 0xff;
     let imem_limit_bytes = (imem_blocks as usize) << 8;
-    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes || !imem.len().is_multiple_of(4) {
+    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes {
         return Err(-22);
     }
 
@@ -1831,18 +1871,27 @@ fn load_gm107_falcon_dmem_imem(
         guard.write(base + 0x1c4, w)?;
     }
 
-    let code_words = imem.len() / 4;
+    // Maxwell 2 netlist images are byte-granular: `GM20x` FECS IMEM is 16,478 B and
+    // GPCCS IMEM is 10,103 B, so the final word carries 2 or 3 valid bytes. Pad it
+    // with zeroes instead of dropping the tail.
+    let code_words = imem.len().div_ceil(4);
     let padded_bytes = ((imem.len() & !0xff) + 0x200).min(imem_limit_bytes);
     let padded_words = padded_bytes / 4;
 
-    guard.write(base + 0x180, 0x0100_0000)?;
+    guard.write(base + 0x180, 0x0100_0000 | (u32::from(secure_imem) << 28))?;
     for idx in 0..padded_words {
         if (idx & 0x3f) == 0 {
             guard.write(base + 0x188, (idx >> 6) as u32)?;
         }
         let w = if idx < code_words {
             let off = idx * 4;
-            u32::from_le_bytes([imem[off], imem[off + 1], imem[off + 2], imem[off + 3]])
+            let remaining = imem.len() - off;
+            // Build the word from explicit byte loads: a runtime-length slice copy
+            // would lower to `memcpy`, which the kernel module must not call.
+            let b1 = if remaining > 1 { imem[off + 1] } else { 0 };
+            let b2 = if remaining > 2 { imem[off + 2] } else { 0 };
+            let b3 = if remaining > 3 { imem[off + 3] } else { 0 };
+            u32::from_le_bytes([imem[off], b1, b2, b3])
         } else {
             0
         };
@@ -1872,22 +1921,27 @@ impl Gm107BootQuarantine {
     }
 }
 
-/// Unpacks GM107 netlist `0x1147e08` from `gm20x.fw`, resets GR, replays `sw_non_ctx_load`,
-/// boots FECS and GPCCS in non-secure mode (`_nv027341rm`/`_nv029616rm`/`_nv027644rm`/
-/// `_nv033527rm`/`_nv033345rm`), discovers `main_ctx_size` via FECS method `0x10`, and
-/// reads live GM107 GPC/TPC floorsweeping geometry.
+/// Unpacks a Maxwell netlist (`GM107` `0x1147e08` or `GM20x` `0x1147fd0`) from
+/// `gm20x.fw`, resets GR, replays `sw_non_ctx_load`, boots FECS and GPCCS in non-secure
+/// mode (`_nv027341rm`/`_nv029616rm`/`_nv027644rm`/`_nv033527rm`/`_nv033345rm`),
+/// discovers `main_ctx_size` via FECS method `0x10`, and reads live GPC/TPC
+/// floorsweeping geometry. `secure_imem` marks the FECS/GPCCS IMEM writes secure
+/// (required on GM200, whose `priv_sec_en` fuse is set).
 #[inline(never)]
-fn boot_gm107_gr_nonsecure(
+fn boot_maxwell_gr_nonsecure(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    netlist_descriptor: u32,
+    secure_imem: bool,
+    gm200_fw: Option<&Gm200GrFirmware>,
     quarantine_out: &mut Gm107BootQuarantine,
 ) -> Result<(u64, Gm107NetlistAlloc), i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
     use nv_rs_core::gpu::gr_netlist;
 
-    let rec = pack.descriptor(GM107_NETLIST_DESCRIPTOR).ok_or(-2)?;
+    let rec = pack.descriptor(netlist_descriptor).ok_or(-2)?;
     let decoded_len = rec.header.decoded_size as usize;
-    if decoded_len == 0 || decoded_len > GM107_NETLIST_MAX_BYTES {
+    if decoded_len == 0 || decoded_len > MAXWELL_NETLIST_MAX_BYTES {
         return Err(-22);
     }
     let mut alloc = Gm107NetlistAlloc::alloc().ok_or(-12)?;
@@ -1926,11 +1980,9 @@ fn boot_gm107_gr_nonsecure(
     if fecs_dmem.is_empty()
         || !fecs_dmem.len().is_multiple_of(4)
         || fecs_imem.is_empty()
-        || !fecs_imem.len().is_multiple_of(4)
         || gpccs_dmem.is_empty()
         || !gpccs_dmem.len().is_multiple_of(4)
         || gpccs_imem.is_empty()
-        || !gpccs_imem.len().is_multiple_of(4)
         || bundle_init.is_empty()
         || !bundle_init.len().is_multiple_of(8)
         || ctx_load.is_empty()
@@ -2195,18 +2247,24 @@ fn boot_gm107_gr_nonsecure(
     let fecs_engctl = guard.read(0x40_9044).unwrap_or(0);
     guard.write(0x40_9044, fecs_engctl & 0x7fff_ffff)?;
 
-    // `_nv033633rm`: Load & start FECS and GPCCS non-secure DMEM/IMEM (NO `0x409614 = 0x70`
-    // reset here — `_nv033330rm` only runs during `_nv031734rm` ctxsw reset!).
-    load_gm107_falcon_dmem_imem(guard, 0x40_9000, 0x40_9620, fecs_dmem, fecs_imem)?;
-    load_gm107_falcon_dmem_imem(guard, 0x41_a000, 0x41_a620, gpccs_dmem, gpccs_imem)?;
+    // `_nv033633rm`: Load & start FECS and GPCCS (non-secure for GM107,
+    // HS ACR WPR1 for GM200).
+    if let Some(gr_fw) = gm200_fw {
+        // GM200: the HS ACR on the PMU bootstraps FECS/GPCCS from WPR1. It
+        // needs PGRAPH/PFIFO enabled, done above, and performs the FECS
+        // handshake itself.
+        run_gm200_acr_hs(guard, pack, fecs_imem, fecs_dmem, gpccs_imem, gpccs_dmem, gr_fw)?;
+    } else {
+        load_gm107_falcon_dmem_imem(guard, 0x40_9000, 0x40_9620, fecs_dmem, fecs_imem, secure_imem)?;
+        load_gm107_falcon_dmem_imem(guard, 0x41_a000, 0x41_a620, gpccs_dmem, gpccs_imem, secure_imem)?;
 
-    // Start FECS & GPCCS (`0x409800 = 0`, `DMACTL = 0`, `BOOTVEC = 0`, `CPUCTL = STARTCPU`).
-    guard.write(0x40_9800, 0)?;
-    guard.write(0x41_a800, 0)?;
-    guard.write(0x40_9104, 0)?;
-    guard.write(0x41_a104, 0)?;
-    guard.write(0x40_910c, 0)?;
-    guard.write(0x41_a10c, 0)?;
+        // Start FECS & GPCCS (`0x409800 = 0`, `DMACTL = 0`, `BOOTVEC = 0`, `CPUCTL = STARTCPU`).
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x41_a800, 0)?;
+        guard.write(0x40_9104, 0)?;
+        guard.write(0x41_a104, 0)?;
+        guard.write(0x40_910c, 0)?;
+        guard.write(0x41_a10c, 0)?;
         guard.write(0x41_a100, 2)?;
         guard.write(0x40_9100, 2)?;
 
@@ -2226,104 +2284,147 @@ fn boot_gm107_gr_nonsecure(
         if !ready {
             return Err(-110);
         }
+    }
 
-        // `_nv033527rm`: SET_WATCHDOG_TIMEOUT (method `0x21`, data `0x3fff_ffff`).
-        guard.write(0x40_9800, 0)?;
-        guard.write(0x40_9500, 0x3fff_ffff)?;
-        guard.write(0x40_9504, 0x21)?;
+    // Shared post-boot steps for both GM200 (ACR) and GM107 (non-secure) paths.
+    // These run after FECS/GPCCS are up and the HS handshake is complete.
 
-        // `_nv033345rm`: FECS method `0x0c` (init ctxsw state), poll `0x409800 == 1`.
-        guard.write(0x40_9800, 0)?;
-        guard.write(0x40_9500, 0)?;
-        guard.write(0x40_9504, 0x0c)?;
-        let mut init_ok = false;
-        for _ in 0..20_000 {
-            let mb0 = guard.read(0x40_9800)?;
-            if mb0 == 1 {
-                init_ok = true;
-                break;
-            }
-            if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
-                return Err(-5);
-            }
-            unsafe { nv_rs_os_busy_us(5) };
-        }
-        if !init_ok {
-            return Err(-110);
-        }
+    // `_nv033527rm`: SET_WATCHDOG_TIMEOUT (method `0x21`, data `0x3fff_ffff`).
+    guard.write(0x40_9800, 0)?;
+    guard.write(0x40_9500, 0x3fff_ffff)?;
+    guard.write(0x40_9504, 0x21)?;
 
-        // FECS method `0x10` (`DISCOVER_IMAGE_SIZE`), poll `0x409800 != 0`.
-        guard.write(0x40_9800, 0)?;
-        guard.write(0x40_9500, 0)?;
-        guard.write(0x40_9504, 0x10)?;
-        let mut img_sz = 0u32;
-        for _ in 0..20_000 {
-            let mb0 = guard.read(0x40_9800)?;
-            if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
-                return Err(-5);
-            }
-            if mb0 != 0 {
-                img_sz = mb0;
-                break;
-            }
-            unsafe { nv_rs_os_busy_us(5) };
+    // `_nv033345rm`: FECS method `0x0c` (init ctxsw state), poll `0x409800 == 1`.
+    guard.write(0x40_9800, 0)?;
+    guard.write(0x40_9500, 0)?;
+    guard.write(0x40_9504, 0x0c)?;
+    let mut init_ok = false;
+    for _ in 0..20_000 {
+        let mb0 = guard.read(0x40_9800)?;
+        if mb0 == 1 {
+            init_ok = true;
+            break;
         }
-        let main_ctx_size = if img_sz >= 0x1000 {
-            u64::from(img_sz)
-        } else {
-            return Err(-110);
-        };
+        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
+        }
+        unsafe { nv_rs_os_busy_us(5) };
+    }
+    if !init_ok {
+        return Err(-110);
+    }
 
-        // `_nv033298rm` (`64055f`..`6410ef`): AFTER `_nv033633rm` (FECS boot), clear/route
-        // GR interrupts, arm per-unit HWW ESRs, and write `_nv033426rm` (`0x400054 = 0x2c35_0f63`).
-        guard.write(0x40_0100, 0xffff_ffff)?;
-        guard.write(0x40_013c, 0xffff_ffff)?;
-        guard.write(0x40_0124, 2)?;
-        guard.write(0x40_9c24, 0x000e_0000)?;
-        let ds_esr2 = guard.read(0x40_584c).unwrap_or(0);
-        guard.write(0x40_584c, ds_esr2 | 2)?;
-        for reg in [
-            0x40_4000, 0x40_4600, 0x40_8030, 0x40_6018, 0x40_4490, 0x40_5840,
-        ] {
-            guard.write(reg, 0xc000_0000)?;
+    // FECS method `0x10` (`DISCOVER_IMAGE_SIZE`), poll `0x409800 != 0`.
+    guard.write(0x40_9800, 0)?;
+    guard.write(0x40_9500, 0)?;
+    guard.write(0x40_9504, 0x10)?;
+    let mut img_sz = 0u32;
+    for _ in 0..20_000 {
+        let mb0 = guard.read(0x40_9800)?;
+        if mb0 == u32::MAX || (mb0 & 0xfff0_0000) == 0xbad0_0000 {
+            return Err(-5);
         }
-        guard.write(0x40_7020, 0x4000_0000)?;
-        guard.write(0x40_5844, 0x00ff_ffff)?;
+        if mb0 != 0 {
+            img_sz = mb0;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(5) };
+    }
+    let main_ctx_size = if img_sz >= 0x1000 {
+        u64::from(img_sz)
+    } else {
+        return Err(-110);
+    };
+
+    // GM200-specific GR init from nouveau `gm200_gr_*`:
+    //   gm200_gr_init_gpc_mmu: 0x418880 = read(0x100c80) & 0xf0001fff,
+    //                          0x418890 = 0, 0x418894 = 0,
+    //                          0x4188b4 = read(0x100cc8),
+    //                          0x4188b8 = read(0x100ccc),
+    //                          0x4188b0 = read(0x100cc4)
+    //   gm200_gr_init_num_active_ltcs: per-GPC 0x5008ac = read(0x100800),
+    //                                  per-GPC 0x50033c = read(0x100804)
+    //   gm200_gr_init_rop_active_fbps: fbp_count = read(0x12006c) & 0xf,
+    //                                  0x408850 &= ~0xf | fbp_count,
+    //                                  0x408958 &= ~0xf | fbp_count
+    //   Tile map for 6 GPC / 24 TPC: row offset 5.
+    // GM200-specific GR init from nouveau `gm200_gr_*`.
+    // `gm200_fw.is_some()` distinguishes GM200 (ACR path) from GM107 (non-secure path).
+    if gm200_fw.is_some() {
+        let c80 = guard.read(0x10_0c80).unwrap_or(0);
+        guard.write(0x41_8880, c80 & 0xf000_1fff)?;
+        guard.write(0x41_8890, 0)?;
+        guard.write(0x41_8894, 0)?;
+        let cc8 = guard.read(0x10_0cc8).unwrap_or(0);
+        let ccc = guard.read(0x10_0ccc).unwrap_or(0);
+        let cc4 = guard.read(0x10_0cc4).unwrap_or(0);
+        guard.write(0x41_88b4, cc8)?;
+        guard.write(0x41_88b8, ccc)?;
+        guard.write(0x41_88b0, cc4)?;
         for g in 0..usize::from(gpc_count) {
             let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
-            guard.write(gpc_base + 0x3038, 0xc000_0000)?;
-            guard.write(gpc_base + 0x0420, 0xc000_0000)?;
-            guard.write(gpc_base + 0x0900, 0xc000_0000)?;
-            guard.write(gpc_base + 0x1028, 0xc000_0000)?;
-            guard.write(gpc_base + 0x0824, 0xc000_0000)?;
-            for t in 0..u32::from(alloc.gpc_tpc_counts[g]) {
-                let tpc_base = gpc_base + 0x4000 + t * 0x800;
-                guard.write(tpc_base + 0x508, 0xffff_ffff)?;
-                guard.write(tpc_base + 0x50c, 0xffff_ffff)?;
-                guard.write(tpc_base + 0x084, 0xc000_0000)?;
-                guard.write(tpc_base + 0x430, 0xc000_0000)?;
-                guard.write(tpc_base + 0x644, 0x00df_fffe)?;
-                guard.write(tpc_base + 0x64c, 5)?;
-            }
-            guard.write(gpc_base + 0x2c90, 0xffff_ffff)?;
-            guard.write(gpc_base + 0x2c94, 0xffff_ffff)?;
+            let pmu_800 = guard.read(0x10_0800).unwrap_or(0);
+            let pmu_804 = guard.read(0x10_0804).unwrap_or(0);
+            guard.write(gpc_base + 0x08ac, pmu_800)?;
+            guard.write(gpc_base + 0x033c, pmu_804)?;
         }
-        for i in 0..ltc_cnt {
-            let be = 0x41_0144 + i * 0x400;
-            guard.write(be, 0x4000_0000)?;
-            guard.write(be - 0xd4, 0x4000_0000)?;
-            guard.write(be + 0xc0, 0xffff_ffff)?;
-            guard.write(be + 0xc4, 0xffff_ffff)?;
+        let fbp_count = guard.read(0x12_006c).unwrap_or(0) & 0xf;
+        let zrop = guard.read(0x40_8850).unwrap_or(0);
+        guard.write(0x40_8850, (zrop & !0xf) | fbp_count)?;
+        let crop = guard.read(0x40_8958).unwrap_or(0);
+        guard.write(0x40_8958, (crop & !0xf) | fbp_count)?;
+    }
+
+    // `_nv033298rm` (`64055f`..`6410ef`): AFTER `_nv033633rm` (FECS boot), clear/route
+    // GR interrupts, arm per-unit HWW ESRs, and write `_nv033426rm` (`0x400054 = 0x2c35_0f63`).
+    guard.write(0x40_0100, 0xffff_ffff)?;
+    guard.write(0x40_013c, 0xffff_ffff)?;
+    guard.write(0x40_0124, 2)?;
+    guard.write(0x40_9c24, 0x000e_0000)?;
+    let ds_esr2 = guard.read(0x40_584c).unwrap_or(0);
+    guard.write(0x40_584c, ds_esr2 | 2)?;
+    for reg in [
+        0x40_4000, 0x40_4600, 0x40_8030, 0x40_6018, 0x40_4490, 0x40_5840,
+    ] {
+        guard.write(reg, 0xc000_0000)?;
+    }
+    guard.write(0x40_7020, 0x4000_0000)?;
+    guard.write(0x40_5844, 0x00ff_ffff)?;
+    for g in 0..usize::from(gpc_count) {
+        let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
+        guard.write(gpc_base + 0x3038, 0xc000_0000)?;
+        guard.write(gpc_base + 0x0420, 0xc000_0000)?;
+        guard.write(gpc_base + 0x0900, 0xc000_0000)?;
+        guard.write(gpc_base + 0x1028, 0xc000_0000)?;
+        guard.write(gpc_base + 0x0824, 0xc000_0000)?;
+        for t in 0..u32::from(alloc.gpc_tpc_counts[g]) {
+            let tpc_base = gpc_base + 0x4000 + t * 0x800;
+            guard.write(tpc_base + 0x508, 0xffff_ffff)?;
+            guard.write(tpc_base + 0x50c, 0xffff_ffff)?;
+            guard.write(tpc_base + 0x084, 0xc000_0000)?;
+            guard.write(tpc_base + 0x430, 0xc000_0000)?;
+            guard.write(tpc_base + 0x644, 0x00df_fffe)?;
+            guard.write(tpc_base + 0x64c, 5)?;
         }
-        for reg in [
-            0x40_0108, 0x40_0138, 0x40_0118, 0x40_0130, 0x40_011c, 0x40_0134,
-        ] {
-            guard.write(reg, 0xffff_ffff)?;
-        }
-        // `_nv033426rm` (GM107 slot `+0x10b0`); slot `+0x1230` (`_nv033718rm`) is a no-op on GM107.
-        guard.write(0x40_0054, 0x2c35_0f63)?;
-        Ok(main_ctx_size)
-    })();
+        guard.write(gpc_base + 0x2c90, 0xffff_ffff)?;
+        guard.write(gpc_base + 0x2c94, 0xffff_ffff)?;
+    }
+    for i in 0..ltc_cnt {
+        let be = 0x41_0144 + i * 0x400;
+        guard.write(be, 0x4000_0000)?;
+        guard.write(be - 0xd4, 0x4000_0000)?;
+        guard.write(be + 0xc0, 0xffff_ffff)?;
+        guard.write(be + 0xc4, 0xffff_ffff)?;
+    }
+    for reg in [
+        0x40_0108, 0x40_0138, 0x40_0118, 0x40_0130, 0x40_011c, 0x40_0134,
+    ] {
+        guard.write(reg, 0xffff_ffff)?;
+    }
+    // `_nv033426rm` (GM107 slot `+0x10b0`); slot `+0x1230` (`_nv033718rm`) is a no-op on GM107.
+    guard.write(0x40_0054, 0x2c35_0f63)?;
+    Ok(main_ctx_size)
+})();
     match boot_res {
         Ok(main_ctx_size) => Ok((main_ctx_size, alloc)),
         Err(err) => {
@@ -2639,6 +2740,393 @@ fn run_legacy_acr_hs_falcon(
         unsafe { nv_rs_os_busy_us(1) };
     }
     guard.read(falcon_base + 0x040)
+}
+
+/// Firmware files the GM200 ACR WPR needs besides the packed container: the
+/// FECS and GPCCS boot loaders and their 76-byte signature records. They are
+/// the files nouveau requests below `nvidia/gm200/gr/`, loaded in sleepable
+/// context before the register lock is taken.
+struct Gm200GrFirmware {
+    fecs_bl: firmware_pack::LoadedFirmware,
+    fecs_sig: firmware_pack::LoadedFirmware,
+    gpccs_bl: firmware_pack::LoadedFirmware,
+    gpccs_sig: firmware_pack::LoadedFirmware,
+}
+
+impl Gm200GrFirmware {
+    unsafe fn request(pci: *mut core::ffi::c_void) -> Result<Self, i32> {
+        Ok(Self {
+            fecs_bl: unsafe {
+                firmware_pack::LoadedFirmware::request(pci, b"nvidia/gm200/gr/fecs_bl.bin\0")?
+            },
+            fecs_sig: unsafe {
+                firmware_pack::LoadedFirmware::request(pci, b"nvidia/gm200/gr/fecs_sig.bin\0")?
+            },
+            gpccs_bl: unsafe {
+                firmware_pack::LoadedFirmware::request(pci, b"nvidia/gm200/gr/gpccs_bl.bin\0")?
+            },
+            gpccs_sig: unsafe {
+                firmware_pack::LoadedFirmware::request(pci, b"nvidia/gm200/gr/gpccs_sig.bin\0")?
+            },
+        })
+    }
+}
+
+/// Size of the WPR1 image: the original aligns the region request to 256 KiB
+/// (`gm200_acr_wpr_alloc`); the composed FECS+GPCCS image is under 64 KiB.
+const GM200_WPR_BYTES: u64 = 0x4_0000;
+/// Root dual-PDE page plus one 128 KiB small-PTE table.
+const GM200_INSTANCE_BYTES: usize =
+    nv_rs_core::gpu::gm200_acr::PAGE_BYTES + nv_rs_core::gpu::gm200_acr::SMALL_PTE_TABLE_BYTES;
+
+struct Gm200AcrScratch {
+    ws: nv_rs_core::gpu::firmware_unpack::Workspace,
+    image: [u8; LEGACY_ACR_MAX_IMAGE],
+    meta: [u8; 64],
+    wpr: [u8; GM200_WPR_BYTES as usize],
+    instance: [u8; GM200_INSTANCE_BYTES],
+}
+
+/// Writes `bytes` to GPU physical address `phys` through the BAR0 PRAMIN
+/// window (register `0x1700` selects a 64 KiB window at `0x700000`), saving and
+/// restoring the window register. Trailing bytes below a word are zero padded.
+#[inline(never)]
+fn pramin_write(guard: &mut LockedGpuRegisters, phys: u64, bytes: &[u8]) -> Result<(), i32> {
+    let saved = guard.read(0x1700)?;
+    let mut window = u32::MAX;
+    let mut result = Ok(());
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let address = phys + off as u64;
+        let selected = (address >> 16) as u32;
+        if selected != window {
+            match guard.write(0x1700, selected) {
+                Ok(()) => window = selected,
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        let word = u32::from_le_bytes([
+            bytes[off],
+            bytes.get(off + 1).copied().unwrap_or(0),
+            bytes.get(off + 2).copied().unwrap_or(0),
+            bytes.get(off + 3).copied().unwrap_or(0),
+        ]);
+        match guard.write(0x70_0000 + (address & 0xffff) as u32, word) {
+            Ok(()) => off += 4,
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
+    }
+    let _ = guard.write(0x1700, saved);
+    result
+}
+
+/// Runs the GM200 HS ACR on the PMU Falcon with WPR1 holding the FECS/GPCCS
+/// light-secure images, then reports whether the two GR falcons came up.
+///
+/// Port of nouveau's `gm200_acr_*` (`wpr_layout`/`build`/`load_setup`) and the
+/// PMU boot of `gm200_flcn_fw_{load,boot}` (`nvidia/gm200/acr/ucode_load.bin`,
+/// signature bundle `0x1143200`). Unlike the stock path this does not use the
+/// HS bootloader: the image's OS/app code and DMEM data are written by PIO and
+/// the descriptor at the start of the DMEM image is patched with WPR1.
+#[inline(never)]
+fn run_gm200_acr_hs(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+    fecs_imem: &[u8],
+    fecs_dmem: &[u8],
+    gpccs_imem: &[u8],
+    gpccs_dmem: &[u8],
+    gr_fw: &Gm200GrFirmware,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::{
+        firmware_unpack::{self, Limits},
+        gm200_acr,
+    };
+    let pci = guard.pci_token();
+
+    // 1. Place WPR1 and its instance block in the top guard the legacy VRAM
+    //    window reserves for first-open surfaces (`mmu::vram::legacy_vram_window`).
+    let raw = guard.read(0x10_0ce0)?;
+    let limit_mb = unsafe { nv_rs_vram_limit_mb() };
+    let vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+        nv_rs_core::mmu::vram::usable_bytes(raw),
+        limit_mb,
+    );
+    let top = vram & !0xfff;
+    if top < 0x40_0000 {
+        return Err(-5);
+    }
+    let wpr_start = (top - 0x20_0000) & !(gm200_acr::WPR_ALIGN_BYTES - 1);
+    let wpr_end = wpr_start.checked_add(GM200_WPR_BYTES).ok_or(-5)?;
+    // The instance block sits below WPR1, both inside one 64 MiB PDE window.
+    let instance_start = wpr_start
+        .checked_sub(GM200_INSTANCE_BYTES as u64)
+        .ok_or(-5)?;
+    if wpr_start == 0 || wpr_end > vram {
+        return Err(-5);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_WPR, (wpr_start >> 12) as u32) };
+
+    // 2. Compose the WPR image from the netlist FECS/GPCCS images and the
+    //    bootloader/signature records.
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+        fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+    }
+    let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<Gm200AcrScratch>()) };
+    if ptr.is_null() {
+        return Err(-12);
+    }
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
+    let _free = ScratchGuard(ptr);
+    let scratch = unsafe { &mut *ptr.cast::<Gm200AcrScratch>() };
+
+    let falcons = [
+        gm200_acr::Falcon {
+            id: 2,
+            bootloader: gr_fw.fecs_bl.bytes(),
+            inst: fecs_imem,
+            data: fecs_dmem,
+            signature: gr_fw.fecs_sig.bytes(),
+            bootloader_imem_offset: 0,
+            flags: 0,
+        },
+        gm200_acr::Falcon {
+            id: 3,
+            bootloader: gr_fw.gpccs_bl.bytes(),
+            inst: gpccs_imem,
+            data: gpccs_dmem,
+            signature: gr_fw.gpccs_sig.bytes(),
+            bootloader_imem_offset: 0,
+            flags: gm200_acr::FLAG_FORCE_PRIV_LOAD,
+        },
+    ];
+    let composed =
+        gm200_acr::compose(&mut scratch.wpr, wpr_start, &falcons).map_err(|_| -22)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 1) };
+
+    // 3. Instance block: identity map of WPR1 through the small aperture.
+    let (root, pte) = scratch.instance.split_at_mut(gm200_acr::PAGE_BYTES);
+    let mut instance = gm200_acr::Instance::new(root, pte).map_err(|_| -22)?;
+    instance.map(wpr_start, GM200_WPR_BYTES).map_err(|_| -22)?;
+    instance
+        .finish(instance_start + gm200_acr::PAGE_BYTES as u64)
+        .map_err(|_| -22)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 2) };
+
+    // 4. Write both regions to VRAM through PRAMIN.
+    let probe = match guard.read(0x70_ffff) {
+        Ok(value) => value,
+        Err(error) => error as u32,
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PRAMIN_PROBE, probe) };
+    pramin_write(guard, wpr_start, &scratch.wpr[..composed.size as usize])?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 3) };
+    pramin_write(guard, instance_start, &scratch.instance)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 4) };
+
+    // 5. Unpack the HS image and its layout record, patch the signature and
+    //    the WPR descriptor at the start of the DMEM data image.
+    let Some((acr_bundle, sig_bundle)) =
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200.acr_firmware_bundles()
+    else {
+        return Err(-2);
+    };
+    let img_rec = pack.tagged(acr_bundle, 0x23).ok_or(-2)?;
+    let hdr_rec = pack.tagged(acr_bundle, 0x18).ok_or(-2)?;
+    let img_len = firmware_unpack::unpack(
+        img_rec.header,
+        img_rec.stored,
+        &mut scratch.image,
+        &mut scratch.ws,
+        Limits {
+            max_output: LEGACY_ACR_MAX_IMAGE,
+            max_blocks: 1024,
+            max_symbols: 1_000_000,
+        },
+    )
+    .map_err(|_| -22)?
+    .bytes();
+    firmware_unpack::unpack(
+        hdr_rec.header,
+        hdr_rec.stored,
+        &mut scratch.meta,
+        &mut scratch.ws,
+        Limits {
+            max_output: 64,
+            max_blocks: 64,
+            max_symbols: 4096,
+        },
+    )
+    .map_err(|_| -22)?;
+    let rd32 = |buf: &[u8], off: usize| -> u32 {
+        u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    let os_code_off = rd32(&scratch.meta, 0) as usize;
+    let os_code_sz = rd32(&scratch.meta, 4) as usize;
+    let os_data_off = rd32(&scratch.meta, 8) as usize;
+    let os_data_sz = rd32(&scratch.meta, 12) as usize;
+    let app_code_off = rd32(&scratch.meta, 20) as usize;
+    let app_code_sz = rd32(&scratch.meta, 24) as usize;
+    if os_code_off + os_code_sz > img_len
+        || app_code_off + app_code_sz > img_len
+        || os_data_off + os_data_sz > img_len
+    {
+        return Err(-22);
+    }
+    if let Some(loc_rec) = pack.tagged(sig_bundle, 0x3b) {
+        if loc_rec.stored.len() >= 4 {
+            let patch_loc = rd32(loc_rec.stored, 0) as usize;
+            let scp_ctl = guard.read(0x10_a008).unwrap_or(0);
+            let is_debug = (scp_ctl & (1 << 20)) != 0;
+            let sig_rec = if is_debug {
+                pack.tagged(sig_bundle, 0x39)
+                    .or_else(|| pack.tagged(sig_bundle, 0x3d))
+            } else {
+                pack.tagged(sig_bundle, 0x3d)
+                    .or_else(|| pack.tagged(sig_bundle, 0x39))
+            };
+            if let Some(sig) = sig_rec {
+                if sig.stored.len() >= 16 && patch_loc + 16 <= img_len {
+                    for i in 0..16 {
+                        scratch.image[patch_loc + i] = sig.stored[i];
+                    }
+                }
+            }
+        }
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 5) };
+    let desc = scratch
+        .image
+        .get_mut(os_data_off..os_data_off + gm200_acr::ACR_DESC_BYTES)
+        .ok_or(-22)?;
+    gm200_acr::patch_acr_desc(desc, wpr_start, wpr_end).map_err(|_| -22)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 6) };
+
+    // 7. Wait for IMEM/DMEM scrubbing, then load the HS image by PIO:
+    //    OS code non-secure, app code secure, OS data to DMEM 0.
+    for _ in 0..10_000 {
+        let dma = guard.read(0x10_a10c)?;
+        if (dma & 0x6) == 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    let mut load_imem = |dst_off: usize, src_off: usize, len: usize, sec: bool| -> Result<(), i32> {
+        if src_off + len > img_len {
+            return Err(-22);
+        }
+        let sec_bit = if sec { 1u32 << 28 } else { 0 };
+        guard.write(
+            0x10_a180,
+            (dst_off as u32 & 0xffff) | (1 << 24) | sec_bit,
+        )?;
+        let mut off = 0usize;
+        while off < len {
+            if (dst_off + off) % 256 == 0 {
+                guard.write(0x10_a188, ((dst_off + off) >> 8) as u32)?;
+            }
+            let w = rd32(&scratch.image, src_off + off);
+            guard.write(0x10_a184, w)?;
+            off += 4;
+        }
+        Ok(())
+    };
+    load_imem(os_code_off, os_code_off, os_code_sz, false)?;
+    load_imem(app_code_off, app_code_off, app_code_sz, true)?;
+    // Write HS data section to DMEM 0 (contains the flcn_acr_desc at offset 0x200).
+    guard.write(0x10_a1c0, 1 << 24)?;
+    let mut off = 0usize;
+    while off < os_data_sz {
+        let w = rd32(&scratch.image, os_data_off + off);
+        guard.write(0x10_a1c4, w)?;
+        off += 4;
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 7) };
+
+    // Write the HS boot descriptor (flcn_bl_dmem_desc_v1) to DMEM[0], as
+    // nouveau's load_bld does. The HS reads it during init to locate code
+    // and data. code_dma_base/data_dma_base point to VRAM (WPR1) since the
+    // HS may DMA data from there.
+    let mut boot_desc = [0u8; gm200_acr::BL_DMEM_DESC_V1_BYTES];
+    boot_desc[0x20..0x24].copy_from_slice(&0u32.to_le_bytes()); // ctx_dma = VIRT
+    // code_dma_base (u64 @ 0x24) = 0: code lives in IMEM, not VRAM DMA
+    boot_desc[0x2c..0x30].copy_from_slice(&(os_code_sz as u32).to_le_bytes()); // non_sec_code_size
+    boot_desc[0x30..0x34].copy_from_slice(&(app_code_off as u32).to_le_bytes()); // sec_code_off
+    boot_desc[0x34..0x38].copy_from_slice(&(app_code_sz as u32).to_le_bytes()); // sec_code_size
+    // code_entry_point @ 0x3c = 0
+    boot_desc[0x40..0x48].copy_from_slice(&wpr_start.to_le_bytes()); // data_dma_base = WPR1 VRAM
+    boot_desc[0x48..0x4c].copy_from_slice(&(GM200_WPR_BYTES as u32).to_le_bytes()); // data_size
+    guard.write(0x10_a1c0, 1 << 24)?;
+    for word in boot_desc.as_chunks::<4>().0 {
+        guard.write(0x10_a1c4, u32::from_le_bytes(*word))?;
+    }
+
+    // Program WPR1 bounds so the HS Falcon can access the region via DMA.
+    // WPR_INFO (0x100cd4) is self-indexed: low 4 bits select the index,
+    // bits 31:8 hold the address >> 8. VPR_WPR_WRITE (0x100cd0) selects
+    // the index for the write.
+    guard.write(0x100cd0, 2)?;  // VPR_WPR_WRITE: select WPR1_ADDR_LO
+    guard.write(0x100cd4, (wpr_start >> 8) as u32)?;  // WPR1 start address
+    guard.write(0x100cd0, 3)?;  // VPR_WPR_WRITE: select WPR1_ADDR_HI
+    guard.write(0x100cd4, (wpr_end >> 8) as u32)?;  // WPR1 end address
+
+    // Boot the HS at IMEM 0, matching run_legacy_acr_hs_falcon exactly:
+    // DMACTL scrubbing already waited above, code/data loaded via PIO,
+    // MAILBOX0 sentinel, BOOTVEC=0, CPUCTL=STARTCPU, wait for HALTED.
+    guard.write(0x10_a040, 0xcafe_beef)?;
+    guard.write(0x10_a044, 0)?;
+    guard.write(0x10_a104, 0)?;
+    guard.write(0x10_a100, 0x2)?;
+    let mut halted = false;
+    for _ in 0..2_000_000 {
+        if (guard.read(0x10_a100)? & 0x10) != 0 {
+            halted = true;
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    let cpuctl = guard.read(0x10_a100)?;
+    let mailbox0 = guard.read(0x10_a040)?;
+    let mailbox1 = guard.read(0x10_a044)?;
+    if halted {
+        guard.write(0x10_a004, 0x10)?;
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mailbox0);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_HS_CPUCTL, cpuctl);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_HS_MB1, mailbox1);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_STAGE, 8);
+    }
+    if mailbox0 != 0 {
+        return Err(-5);
+    }
+
+    // 9. The HS bootstraps FECS and GPCCS; report both mailboxes.
+    let fecs_mb0 = guard.read(0x40_9800)?;
+    let gpccs_mb0 = guard.read(0x41_a800)?;
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_MB0, fecs_mb0);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_GPCCS_MB0, gpccs_mb0);
+    }
+    if fecs_mb0 != 1 {
+        return Err(-110);
+    }
+    Ok(())
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -3499,7 +3987,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let mut release_uuid: Option<[u8; 16]> = None;
         {
             let _api = unsafe { ApiGuard::acquire() };
-            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+            if profile.id.is_maxwell() {
                 let _reg = unsafe { lease.lock_register_io() }?;
                 unsafe { crate::rmapi_node::clear_gm107_quarantine(pci)? };
             }
@@ -3539,6 +4027,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FW, 0) };
         }
     }
+    // GM200's HS ACR bootstraps FECS/GPCCS from WPR1 with their boot loaders and
+    // signature records, which the packed container does not carry. Request them
+    // here, in sleepable context, before the register lock is taken.
+    let gm200_gr_fw = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        unsafe { Gm200GrFirmware::request(pci) }.ok()
+    } else {
+        None
+    };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -3688,9 +4184,54 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
+                // GM200 resolves an ACR plan, but the legacy HS run never patches the
+                // `flcn_acr_desc` WPR region, so it cannot load FECS/GPCCS. Try the
+                // non-secure Maxwell netlist path instead (as GM107 does) and skip the
+                // HS run to keep this fuse hypothesis test clean.
+                let gm200_nonsecure =
+                    profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                        if gm200_nonsecure {
+                            let boot = boot_maxwell_gr_nonsecure(
+                                &mut guard,
+                                &pack,
+                                GM20X_NETLIST_DESCRIPTOR,
+                                true,
+                                gm200_gr_fw.as_ref(),
+                                &mut gm107_quarantine,
+                            );
+                            let code = match &boot {
+                                Ok((sz, _)) => {
+                                    gm107_ctx_size = Some(*sz);
+                                    0
+                                }
+                                Err(err) => *err as u32,
+                            };
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_BOOT, code) };
+                            match boot {
+                                Ok((_, alloc)) => gm107_netlist = Some(alloc),
+                                Err(_) => {
+                                    let caps = guard.read(0x40_9620).unwrap_or(0);
+                                    let gpccs_caps = guard.read(0x41_a620).unwrap_or(0);
+                                    let cpuctl = guard.read(0x40_9100).unwrap_or(0);
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_LEGACY_IMEM_CAP,
+                                            (caps & 0xffff) | ((gpccs_caps & 0xffff) << 16),
+                                        )
+                                    };
+                                    unsafe {
+                                        nv_rs_bringup_note(
+                                            pci,
+                                            NOTE_LEGACY_FECS_CPUCTL,
+                                            cpuctl,
+                                        )
+                                    };
+                                }
+                            }
+                        } else if let Ok(mb0) = run_legacy_acr_hs_falcon(
                             &mut guard,
                             &pack,
                             profile.id,
@@ -3719,7 +4260,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             return Err(-22);
                         }
                     };
-                    match boot_gm107_gr_nonsecure(&mut guard, &pack, &mut gm107_quarantine) {
+                    match boot_maxwell_gr_nonsecure(
+                        &mut guard,
+                        &pack,
+                        GM107_NETLIST_DESCRIPTOR,
+                        false,
+                        None,
+                        &mut gm107_quarantine,
+                    ) {
                         Ok((sz, alloc)) => {
                             gm107_ctx_size = Some(sz);
                             gm107_netlist = Some(alloc);
@@ -3811,10 +4359,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         .as_ref()
         .and_then(|alloc| alloc.probed_topology())
         .or_else(|| probe_legacy_gr_topology(&mut guard));
-    // Non-runtime diagnostic bring-up on GM107 runs FECS/GPCCS only for the probe above:
+    // Non-runtime diagnostic bring-up on Maxwell runs FECS/GPCCS only for the probe above:
     // halt GR and confirm reset before returning `-95` (quarantining if reset cannot be
     // confirmed), while leaving `runtime == true` running for golden activation.
-    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 && !runtime {
+    if gm107_netlist.is_some() && !runtime {
         if !halt_gm107_gr_engines(&mut guard) {
             gm107_quarantine.need_pgraph_reset = true;
         }
@@ -3854,7 +4402,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     golden.as_ref(),
                     probed_topology,
                 ) {
-                    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                    if gm107_netlist.is_some() {
                         let halted = lease
                             .lock_register_io()
                             .is_ok_and(|mut g| halt_gm107_gr_engines(&mut g));

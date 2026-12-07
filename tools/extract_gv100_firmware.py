@@ -43,7 +43,11 @@ DEFAULT_OBJECT = next(
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
 GM107_NETLIST_DESCRIPTOR = 0x1147E08
-GM107_NETLIST_MAX_BYTES = 0x14000
+# First Maxwell 2 (`GM20x`) netlist in the 580.178.04 container. Same region layout as
+# the validated GM107 netlist, with the GM20x FECS/GPCCS images (GPCCS IMEM 10,103 B).
+GM20X_NETLIST_DESCRIPTOR = 0x1147FD0
+NETLIST_DESCRIPTORS = (GM107_NETLIST_DESCRIPTOR, GM20X_NETLIST_DESCRIPTOR)
+NETLIST_MAX_BYTES = 0x14000
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
 BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
@@ -101,10 +105,12 @@ LEGACY_FAMILY_BUNDLES = {
 }
 
 # Direct (non-bundled) firmware descriptors required per legacy family:
-#   GM107 (`gm20x.fw`): netlist image `0x1147e08` (71,624 B decoded, 32 regions:
-#     FECS/GPCCS non-secure DMEM/IMEM + sw_bundle_init + sw_ctx_load + sw_non_ctx_load + sw_method_init).
+#   GM107/GM20x (`gm20x.fw`): netlist images `0x1147e08` (GM107, 71,624 B decoded) and
+#     `0x1147fd0` (GM20x, 74,176 B decoded). Both carry 32 regions: FECS/GPCCS
+#     non-secure DMEM/IMEM + sw_bundle_init + sw_ctx_load + sw_non_ctx_load +
+#     sw_method_init.
 LEGACY_FAMILY_DIRECT = {
-    "gm20x": (0x1147e08,),
+    "gm20x": (0x1147e08, 0x1147fd0),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -219,18 +225,18 @@ def pack_has_descriptor(path: Path, target_descriptor: int) -> bool:
         if (flags & 1) == 0 and decoded_size != stored_bytes:
             return False
         if desc == target_descriptor:
-            if target_descriptor == GM107_NETLIST_DESCRIPTOR and not (
-                0 < decoded_size <= GM107_NETLIST_MAX_BYTES
+            if target_descriptor in NETLIST_DESCRIPTORS and not (
+                0 < decoded_size <= NETLIST_MAX_BYTES
             ):
                 return False
             stored = data[offset:offset + stored_bytes]
             expected_sha = data[base + 32:base + 64]
             if hashlib.sha256(stored).digest() != expected_sha:
                 return False
-            if target_descriptor == GM107_NETLIST_DESCRIPTOR and (flags & 1) != 0:
+            if target_descriptor in NETLIST_DESCRIPTORS and (flags & 1) != 0:
                 inflater = zlib.decompressobj(-15)
                 try:
-                    decoded = inflater.decompress(stored, GM107_NETLIST_MAX_BYTES + 1)
+                    decoded = inflater.decompress(stored, NETLIST_MAX_BYTES + 1)
                 except zlib.error:
                     return False
                 if not inflater.eof or inflater.unconsumed_tail or len(decoded) != decoded_size:

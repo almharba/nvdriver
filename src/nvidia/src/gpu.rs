@@ -82,6 +82,7 @@ pub mod gp106_sec2_control;
 pub mod gp106_sec2_inputs;
 pub mod gp106_sec2_run;
 pub mod gp106_sec2_tlb;
+pub mod gm200_acr;
 pub mod gp106_upload;
 pub mod gp106_wpr;
 pub mod gr_fecs_start;
